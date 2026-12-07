@@ -712,6 +712,15 @@ function check(d, regel, waar, x){
         /function overzichtRegels\(\)/.test(w) && /productdata gevuld/i.test((w.match(/function overzichtRegels\(\)\{[\s\S]*?\n\}/) || [''])[0]) && !/S\.snap\.klassen|sn\.klassen/.test(w) && !/sn\.overzicht\.map|S\.snap\.overzicht\.map/.test(w) && /dekkingNa\(\)/.test(w), '');
     }
   }
+  /* ---------- D85: VASTE REGEL pakbonlezer (Daan 07-12) ---------- */
+  if(doe('D85')){
+    const h = fs.readFileSync(path.join(__dirname, '..', '..', 'containerplanning.html'), 'utf8'), lz = fs.readFileSync(path.join(__dirname, '..', '..', 'wh', 'cplezer.js'), 'utf8');
+    const ink = (h.match(/async function inkoopToepassen[\s\S]*?\n\}/) || [''])[0], zb = (h.match(/function zoekBestaand[\s\S]*?\n\}/) || [''])[0];
+    check('D85', '§7 VASTE REGEL pakbonlezer (Daan 07-12): één container per containernummer (Excel-tabbladen, Red Sun-tabellen, Todo-kolom), bestaand nummer = bijwerken / aanvullen / splitsen, aantallen altijd van het document (nooit open inkoopaantallen), ETA = documentdatum + 8 weken, kaal getal als code → EAN uit de omschrijving, PO als kopregel en gesplitst, leveranciers Twinco/Fanda/Chuanyu',
+      /perContainer/.test(lz) && /const nummer = true|nummer:true/.test(zb) && /split:true/.test(zb) && /aanvullen/.test(zb) && /nooit regels uit de open inkoopaantallen/.test(ink) && !/inPo\.entries\(\)\]\.filter\(\(\[k\]\) => !vastCodes/.test(ink)
+      && /ETA_STANDAARD = 56/.test(h) && /parseWallaceOcr/.test(h) && /CONTAINER\\s\*\\\/\\s\*SEAL/.test(h) && /groepPO/.test(lz) && /po_verdeling/.test(lz) && /honorchain\|twinco/.test(h) && /id:'chuanyu'/.test(h) && /haijie\|fanda/.test(h)
+      && fs.existsSync(path.join(__dirname, 'containernummer.js')) && fs.existsSync(path.join(__dirname, 'pakbonset.js')), '');
+  }
   /* ---------- schrijven: alles onderschept, productcode heilig ---------- */
   if(doe('D1')) check('D1', '§1 Picqer alleen lezen: 0 geblokkeerde schrijfpogingen, geen aanroep van het tussenstation', T.blocked.length === 0, JSON.stringify(T.blocked.slice(0, 3)));
   console.log('\nINFO ' + info.join('\nINFO '));

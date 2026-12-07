@@ -156,13 +156,13 @@ const check = (n, v, x) => { (v ? ok : fout).push(n); console.log((v ? 'OK   ' :
   check('Inkoopcontrole: 30 + 70 > 90 → gele regel met nog beschikbaar 60', /RP0200:70!60/.test(N.y2) && N.v3 === 1, N.y2);
   check('Verschillend containernummer: geen "Mogelijk dubbel" en samenvoegen weigert', N.dubbel === 0 && /verschillend containernummer/.test(N.samenMelding), [N.dubbel, N.samenMelding]);
 
-  // geen leesbare pakbon: alle open inkoopregels, oranje, met melding
+  // geen leesbare pakbon: leeg laten met melding (aantallen komen altijd van het document)
   const G = await P.evaluate(async () => {
     const X = CP_TEST, c = X.ensureData({ id:90072, leverancier:'Testleverancier Co., Ltd.', status:'concept', data:{ regels:[] } }); X.cont().push(c);
     const r = await X.inkoopToepassen(c, [7201]);
     return { tekst:X.inkoopTekst(r), regels:c.data.regels.map(x => [x.productcode, x.totaal, x.bevestigd].join('|')) };
   });
-  check('Zonder leesbare pakbon: alle open inkoopregels, oranje, met melding "geen pakbon … nakijken"', /^Geen pakbon: alle open inkoopregels/.test(G.tekst) && G.regels.includes('RP0100|100|false') && G.regels.includes('E4005-10KG|20|false') && G.regels.every(x => x.endsWith('|false')), G);
+  check('Zonder leesbare pakbon: geen regels uit open inkoopaantallen (leeg, met duidelijke melding)', /^Geen leesbare pakbon of factuur/.test(G.tekst) && G.regels.length === 0, G);
 
   // vaste regels (bevestigd of verdeeld) blijven staan, ook bij opnieuw nemen
   const V = await P.evaluate(async () => {

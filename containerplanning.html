@@ -759,6 +759,10 @@ function parsePakbon(text){
       mm = l2.match(RX_REGEL);
     }
     if(mm && !mm[1] && !/[A-Za-z]/.test(mm[2])) mm = null; // zonder volgnummer moet er tekst in staan
+    if(mm && mm[1] && !/[A-Za-z]/.test(mm[2])){   // "7   400   50   8   37 - 44 …": de omschrijving staat op de regel erboven
+      const m3 = l.replace(/^(\d{1,2})[\s.:]+/, '$1 § ').match(RX_REGEL);
+      if(m3 && m3[2] === '§') mm = m3;
+    }
     return mm;
   };
   lines.forEach((l, i) => { const mm = probeer(l); isRow[i] = !!mm; rowOf[i] = mm; });
@@ -776,8 +780,9 @@ function parsePakbon(text){
       return;
     }
     const next = (i + 1 < lines.length && !isRow[i+1] && !skip(lines[i+1]) && !/^total/i.test(lines[i+1])) ? lines[i+1] : '';
-    const desc = mm[2].trim();
+    let desc = mm[2].trim();
     const context = ctx.join(' ');
+    if(desc === '§') desc = (context + ' ' + next).replace(/\s+/g, ' ').trim() || '?';
     const serie = (mm[6] || '').replace(/\s+/g, ' ');
     let aantal = mm[5] ? +mm[5] : null;
     if(aantal === null && serie){ const sr = serie.split('-').map(x => +x.trim()); if(sr[1] >= sr[0]) aantal = sr[1] - sr[0] + 1; }
@@ -791,7 +796,61 @@ function parsePakbon(text){
     res.regels.push(r);
     ctx = [];
   });
+  if(/CONTAINER\s*#/i.test(raw)){   // scan: de gewone rijen herkennen te weinig; lees op de reeks palletnummers
+    const o = parseWallaceOcr(raw);
+    const goed = res.regels.filter(r => r.serie).length;   // rijen zonder reeks palletnummers zijn ruis (adresregel, kop)
+    const scan = raw.split(/\r?\n/).filter(l => l.includes('|')).length >= 3;   // tekstherkenning laat tabellijnen als | achter; een gewone tekst-PDF niet
+    if(o.length && (scan ? o.length >= goed : (o.length > goed || (o.length === goed && res.regels.length > goed)))){ res.regels = o; res.ocrRijen = true; }
+  }
   return res;
+}
+// Wallace-paklijst als scan (tekstherkenning): de rijen zijn te herkennen aan de reeks palletnummers (1-3, 4-4, 5-11 …), die altijd aansluiten.
+// Links ervan staan: [omschrijving] stuks · per pallet · pallets. Klopt stuks niet met per × pallets (ruis), dan geldt per × pallets en blijft de regel op nakijken.
+function parseWallaceOcr(raw){
+  const lines = String(raw || '').split(/\r?\n/), uit = [];
+  const RX_RANGE = /(?<![\w.])(\d{1,3})\s*-\s*(\d{1,3})(?![\w-])/g;
+  let verwacht = 1, vorige = '';
+  lines.forEach(regel => {
+    const l = regel.replace(/[|\[\]()]/g, ' ').replace(/\s+/g, ' ').trim();
+    let hit = null, m; RX_RANGE.lastIndex = 0;
+    while(!hit && (m = RX_RANGE.exec(l))){
+      if(+m[1] === verwacht && +m[2] >= +m[1] && /\d/.test(l.slice(m.index + m[0].length, m.index + m[0].length + 14))) hit = m;
+    }
+    if(!hit){ if(l && !/^(total|b\s*\/\s*l|container|shipped|declaration|we declare)/i.test(l)) vorige = l; return; }
+    const pallets = +hit[2] - +hit[1] + 1;
+    let links = l.slice(0, hit.index).replace(/^\W*\d{1,2}(?:\s*[\/\\]\s*|\s+)/, ' ').replace(/^[\W_]+/, '').trim();
+    const rest = l.slice(hit.index + hit[0].length).split(/\s+/).map(x => num(x.replace(/[^\d.,]/g, ''))).filter(x => x != null);
+    const ints = []; let tk = links.split(' ');
+    while(tk.length && ints.length < 3 && /^\d{1,5}$/.test(tk[tk.length - 1])) ints.unshift(+tk.pop());
+    let desc = tk.join(' ').replace(/[\s=_.,;:'"“”‘’]+$/, '').trim();
+    let qty = ints.length >= 3 ? ints[0] : null, per = ints.length >= 2 ? ints[ints.length - 2] : null;
+    if(ints.length >= 1 && ints[ints.length - 1] !== pallets && ints.length < 3) per = ints.length >= 2 ? per : ints[0];
+    if(!per) per = qty && pallets ? Math.round(qty / pallets) : 1;
+    let nakijken = false;
+    if(qty !== per * pallets){ qty = per * pallets; nakijken = true; }
+    const codeTok = t => /^[A-Za-z]{1,6}\d*[A-Za-z0-9.\/]*(?:-[A-Za-z0-9.]+)*-?$/.test(t) && /[A-Za-z]/.test(t) && /\d|-/.test(t);
+    const codeVan = txt => {
+      let w = txt.split(' ').filter(Boolean);
+      if(w.length > 1 && /^[A-Za-z]{2,4}$/.test(w[0]) && /^\d+X\d+/i.test(w[1])) w = [w[0] + w[1]].concat(w.slice(2));
+      const t = (w[0] || '').replace(/^[\W_]+/, '');
+      const cut = t.match(/^(.+?)-(?=[A-Z]{4,}|\d{1,3}MM\b)/);
+      const c = (cut ? cut[1] : t).replace(/[-.\/]+$/, '').replace(/^\d{1,2}\//, '');
+      return /[A-Za-z]/.test(c) && /\d|-/.test(c) && c.length >= 4 && !/^\d+x\d+$/i.test(c) && !/^(MAT|ROLL|RUBBER|KOKOSMAT)$/i.test(c) ? c : null;
+    };
+    let code = codeVan(desc);
+    if(!code && vorige){ const c2 = codeVan(vorige); if(c2){ code = c2; desc = (vorige + ' ' + desc).trim(); } }
+    if(!code){ code = '?'; nakijken = true; if(!desc) desc = 'regel niet goed leesbaar (rij ' + (uit.length + 1) + ')'; }
+    const bruto_per = rest.length >= 2 && rest[1] > 0 && rest[1] <= 5000 ? afr(rest[1]) : null;
+    const r = pbRegel(code, desc, qty, per, { bruto_per });
+    r.aantal = pallets; r.serie = hit[1] + ' - ' + hit[2]; r.sl = uit.length + 1;
+    r.soort = per >= 2 && (bruto_per == null || bruto_per >= 100) ? 'pallet' : 'los';
+    if(nakijken) r.nakijken = true;
+    uit.push(r); verwacht = +hit[2] + 1; vorige = '';
+  });
+  // een code waar een letter van is weggevallen ("OM100X150" naast "SOM100X150") wordt de volledige code
+  const codes = uit.map(r => r.pakbon_code).filter(c => c !== '?');
+  uit.forEach(r => { const c = r.pakbon_code; if(c === '?') return; const volledig = codes.find(x => x.length === c.length + 1 && x.toUpperCase().endsWith(c.toUpperCase())); if(volledig){ r.pakbon_code = volledig; r.nakijken = true; } });
+  return uit;
 }
 // eenvoudige vorm: code <tab> pallets <tab> stuks per pallet   of   code <tab> aantal
 function parseSimpel(text){
@@ -984,6 +1043,44 @@ function leesNingbo(text, L){
   return res;
 }
 
+/* Dongguan Chuanyu Green Technology — rubbertegels in m² (per pallet) + clips; geen productcodes: de regel krijgt de naam en blijft oranje (nooit een code gokken) */
+function leesChuanyu(text, L){
+  const res = kopBasis(text);
+  res.ref = zoek1(text, /Packing\s*List\s*No\.?\s*:?\s*([A-Z]?\d{8,})/i);
+  const tot = text.match(/\(\s*(\d+)\s*\)\s*PALLETS/i); if(tot) res.totaal_eenheden = +tot[1];
+  const nm = s => String(s || '').replace(/\d+\s*cm\s*\*.*$|\*\s*[\d.]+\s*(cm|mm).*$/i, '').trim();
+  const maat = (i) => { const w = [L[i - 1], L[i], L[i + 1], L[i + 2]].filter(Boolean).map(x => x.s).join(' ').match(/(\d+)\s*cm\s*\*\s*(\d+)\s*cm[\s\S]*?\*\s*([\d.]+)\s*(cm|mm)/i); return w ? w[1] + 'x' + w[2] + 'x' + w[3] + w[4] : ''; };
+  const regel = (naam, i, totaal, per, pallets, eenheid) => {
+    const r = pbRegel(naam, [naam, maat(i), eenheid].filter(Boolean).join(' '), totaal, per || 1, { soort:'pallet' });
+    r.aantal = pallets; r.geenCode = true; r.nakijken = true; if(eenheid === 'm²') r.maat_eenheid = 'm²';
+    res.regels.push(r); return r;
+  };
+  let palletsTegels = 0;
+  L.forEach((l, i) => {
+    const k = kolommen(l.s);
+    const j = k.findIndex(x => /^\d+\s*pallets?$/i.test(x));
+    if(j >= 1 && /^\d+$/.test(k[j - 1]) && /^\d+$/.test(k[j + 1] || '')){
+      let naam = j >= 2 ? k[j - 2] : '';
+      if(!naam){ const boven = kolommen((L[i - 1] || {}).s)[0], onder = kolommen((L[i + 1] || {}).s)[0]; naam = [nm(boven), nm(onder)].filter(x => x && !/^\d/.test(x)).join(' '); }
+      const p = +k[j].match(/\d+/)[0]; palletsTegels += p;
+      regel(naam || 'tegel', i, +k[j + 1], +k[j - 1], p, 'm²'); return;
+    }
+    if(k.length >= 6 && /^[A-Za-z][A-Za-z ]+$/.test(k[0]) && /^\d+$/.test(k[1]) && k[1] === k[2] && !/clip/i.test(k[0]) && !/^(black|total)/i.test(k[0])){
+      palletsTegels += 1; regel(k[0], i, +k[1], +k[1], 1, 'm²'); return;
+    }
+    const c = k.findIndex(x => /^\d+\s*pcs$/i.test(x));
+    if(c >= 1 && k.some(x => /cart/i.test(x))){
+      const dozen = +((k.find(x => /cart/i.test(x)) || '').match(/\d+/) || [0])[0];
+      const r = regel('Black CLIP ' + (k.find(x => /cm\*/.test(x)) || '').replace(/cm/g, ''), i, +k[c].match(/\d+/)[0], dozen ? Math.round(+k[c].match(/\d+/)[0] / dozen) : 1, 0, null);
+      r.soort = 'los'; r.aantal = dozen || 1; r.clips = true;
+    }
+  });
+  const clip = res.regels.find(r => r.clips);
+  if(clip && res.totaal_eenheden) clip.pallets = Math.max(0, res.totaal_eenheden - palletsTegels);
+  res.notities.push('Geen productcodes op deze pakbon: de regels staan op naam (tegels in m²) en blijven oranje tot er een code bij is.');
+  return res;
+}
+
 /* Xiamen Honorchain — paklijst: PO | code | omschrijving | QTY | CTNS | pallet | bruto | netto | m3 (Excel: cellen 3 spaties uit elkaar) */
 function leesHonorchain(text, L){
   const res = kopBasis(text);
@@ -1006,19 +1103,29 @@ function leesHonorchain(text, L){
 function leesRedSun(text, L){
   const res = kopBasis(text);
   res.ref = zoek1(text, /Inv\.?\s*No\.?\s*:?\s*([\w-]+)/i);
+  let huidig = null; const tot = {};   // twee containers op één paklijst: "CONTAINER /SEAL ： TIIU6477166 / J3547824", elk met een eigen TOTAL
   L.forEach(l => {
+    const mc = l.s.match(/CONTAINER\s*\/\s*SEAL\s*[:：]?\s*([A-Z]{3}U\d{7})/i);
+    if(mc){ huidig = mc[1].toUpperCase(); return; }
     const k = kolommen(l.s);
     if(k[0] === 'N/M') k.shift();
+    if(huidig && /^TOTAL$/i.test(k[0] || '') && k.length >= 3 && /^\d+$/.test(k[1])){
+      const n = k.length >= 6 ? { stuks:+k[1], colli:+k[2] } : { stuks:null, colli:+k[1] };
+      tot[huidig] = n; return;
+    }
     if(k.length === 10 && /^\d+$/.test(k[2]) && /^\d+$/.test(k[3])){
       const pcs = +k[2], ctn = +k[3];
       res.regels.push(pbRegel(k[0], k[1], pcs, ctn ? pcs / ctn : 1, { bruto_per:afr(num(k[5]) * (ctn ? pcs / ctn : 1)) }));
+      if(huidig) res.regels[res.regels.length - 1].container = huidig;
     } else if(k.length === 9 && /^\d+$/.test(k[2]) && /^\d+\.\d+$/.test(k[3])){
       // het aantal dozen staat op een eigen regel onder het artikel; "one piece in one carton" → per 1
       const pcs = +k[2];
       res.regels.push(pbRegel(k[0], k[1], pcs, 1, { bruto_per:afr(num(k[4])) }));
+      if(huidig) res.regels[res.regels.length - 1].container = huidig;
     } else if(k.length === 4 && /^\d+$/.test(k[0]) && res.regels.length) res.totaal_eenheden = +k[0];
     else if(k.length === 3 && /^\d+$/.test(k[0]) && /^[\d.]+$/.test(k[1]) && res.regels.length && !res.totaal_eenheden) res.totaal_eenheden = +k[0];
   });
+  if(Object.keys(tot).length > 1) res.docTotalen = tot;
   return res;
 }
 
@@ -1129,9 +1236,13 @@ function leesTodo(text, L){
     const delen = d.rond.filter(t => t.y > d.y).sort((a, b) => b.y - a.y).map(t => t.t)
       .concat(d.eigen ? [d.eigen] : [])
       .concat(d.rond.filter(t => t.y <= d.y).sort((a, b) => b.y - a.y).map(t => t.t));
-    const oms = delen.join(' ');
+    let oms = delen.join(' ');
+    const pos = (oms.match(/PO\s?\d{4}-\d{4,}/gi) || []).map(x => x.replace(/\s+/g, '').toUpperCase());
+    oms = oms.replace(/PO\s?\d{4}-\d{4,}/gi, ' ').replace(/[\d.,]+\s*CBM\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    const code = (oms.split(' ').find(w => /[A-Za-z]/.test(w) && /[\d-]/.test(w)) || oms.split(' ')[0] || '');
     const per = d.pkg ? d.qty / d.pkg : 1, bp = d.gw && d.pkg ? afr(d.gw / d.pkg) : null;
-    d.regel = pbRegel(oms, oms, d.qty, per, { bruto_per:bp, soort:(per >= 2 && bp >= 100) ? 'pallet' : 'los', eenheid:/roll/.test(d.eh) ? 'rol' : null });
+    d.regel = pbRegel(code, oms, d.qty, per, { bruto_per:bp, soort:(per >= 2 && bp >= 100) ? 'pallet' : 'los', eenheid:/roll/.test(d.eh) ? 'rol' : null });
+    if(pos.length) d.regel.po = [...new Set(pos)].join(' + ');
     res.regels.push(d.regel);
   });
   // meerdere containers: elk containernummer staat (verticaal gecentreerd) naast zijn eigen groep regels
@@ -1258,7 +1369,8 @@ const PAKBON_LEV = [
   { id:'redsun',    naam:'Zhejiang Red Sun Edu. co. Ltd. (Wuzhi)',           zoek:/red\s*sun/i,            herken:/RED SUN EDUCATION/i,                    lees:leesRedSun },
   { id:'selected',  naam:'Selected Furniture Company Limited',               zoek:/selected\s*furniture/i, herken:/Selected Furniture/i,                   lees:leesSelected },
   { id:'gardenya',  naam:'Gardenya Plastik Sanayi Ticaret Ltd. Sti.',        zoek:/gardenya/i,             herken:/gardenya/i,                             lees:leesGardenya },
-  { id:'honorchain', naam:'Xiamen Honorchain Industry',               zoek:/honorchain/i,           herken:/Xiamen Honorchain/i,                    lees:leesHonorchain },
+  { id:'honorchain', naam:'Xiamen Honorchain Industry',               zoek:/honorchain|twinco/i,    herken:/Xiamen Honorchain|Hongkong Twinco|Hong\s*Kong Twinco/i, lees:leesHonorchain },
+  { id:'chuanyu',   naam:'Dongguan Chuanyu Green Technology Co., Limited', zoek:/chuanyu/i,        herken:/Dongguan Chuanyu|chuanyusp|cyuchina/i,  lees:leesChuanyu },
   { id:'todo',      naam:'Qingdao Todo Rubber Co., Ltd.',                    zoek:/todo\s*rubber|qingdao\s*todo/i, herken:/Todo Rubber/i,                 lees:leesTodo }
 ];
 const WALLACE = { id:'wallace', naam:'Wallace Langford & Associates', zoek:/wallace/i };
@@ -1303,7 +1415,7 @@ function leesPakbonTekst(text, L){
   r.verzonden = docDatum(text);
   const conts = [...new Set(r.regels.map(x => x.container).filter(Boolean))];
   r.docs = conts.length > 1
-    ? conts.map(cn => ({ container:cn, regels:r.regels.filter(x => x.container === cn), totaal_stuks:null, totaal_eenheden:null }))
+    ? conts.map(cn => ({ container:cn, regels:r.regels.filter(x => x.container === cn), totaal_stuks:r.docTotalen && r.docTotalen[cn] ? r.docTotalen[cn].stuks : null, totaal_eenheden:r.docTotalen && r.docTotalen[cn] ? r.docTotalen[cn].colli : null }))
     : [{ container:conts[0] || r.container || (r.containers.length === 1 ? r.containers[0] : null), regels:r.regels, totaal_stuks:r.totaal_stuks, totaal_eenheden:r.totaal_eenheden }];
   return r;
 }
@@ -1655,8 +1767,7 @@ async function inkoopToepassen(c, ids, opt){
       if(dit + ander > e.nog + 1e-9){ r0.verschil = { soort:'aantal', pakbon:dit, inkoop:Math.max(0, e.nog - ander) }; r0.pakbon = info; r0.bevestigd = false; }
     });
   } else {
-    nieuw = [...inPo.entries()].filter(([k]) => !vastCodes.has(k)).map(([k, e]) => ({ id:'r' + uid(), pakbon_code:e.code, omschrijving:e.naam, context:'', totaal:e.nog, per:1, aantal:e.nog, soort:'los', bruto_per:null, factor:1, factor_bron:'vast',
-      productcode:e.code, match:'inkooporder', bevestigd:false, reden:'geen pakbon: alle open inkoopregels van ' + e.po.join(' + ') + ', nakijken', po:e.po.join(' + ') || null }));
+    nieuw = [];   // geen leesbare pakbon: nooit regels uit de open inkoopaantallen (aantallen komen altijd van het document); leeg laten met een melding
   }
   c.data.regels = vast.concat(nieuw);
   c.data.regels.forEach((r, i) => { r.sl = i + 1; });
@@ -1669,7 +1780,7 @@ async function inkoopToepassen(c, ids, opt){
   return { n:nieuw.length, verschillen:nieuw.filter(r => r.verschil).length, behouden:vast.length, po:pos, onzeker, zonderPakbon:!bron.length, lev:c.leverancier };
 }
 function inkoopTekst(r){
-  if(r.zonderPakbon) return 'Geen pakbon: alle open inkoopregels van ' + r.po.join(' + ') + ' (' + plural(r.n, 'regel', 'regels') + '), nakijken: alles staat oranje.';
+  if(r.zonderPakbon) return 'Geen leesbare pakbon of factuur bij ' + r.po.join(' + ') + ': er zijn geen regels aangemaakt, want de aantallen komen altijd van het document. Lees de pakbon of factuur in.';
   return 'Pakbon bepaalt de regels; inkooporder ' + r.po.join(' + ') + ' gaf de Picqer-codes en de controle: ' + plural(r.n, 'regel', 'regels') + (r.verschillen ? ', ' + r.verschillen + ' met verschil pakbon ↔ inkoop (geel)' : ', alles klopt met de inkoop')
     + (r.behouden ? '; ' + r.behouden + ' vaste regel(s) niet aangeraakt' : '') + (r.onzeker ? '; ' + r.onzeker + ' regel(s) zonder zekere Picqer-code (oranje)' : '') + '.';
 }
@@ -2593,7 +2704,7 @@ async function route(){
   return viewHome();
 }
 window.addEventListener('hashchange', route);
-window.CP_TEST = { labelLijst:c => labelLijst(c), maakLabels:(c, l) => maakLabels(c, l), zetBestandKlaar:fn => { bestandKlaar = fn; }, testStil:() => { window.__saves = 0; save = () => { window.__saves++; }; bewaarContainer = async () => { window.__saves++; return null; }; laadGeenPlek = async () => {}; }, zetGeenPlek:m => { GEENPLEK = m; }, sppVan, herkomst, isEU, perLevVan, invulCodes:c => invulCodes(c), lossenIngevuld:code => lossenIngevuld(code), doosVan:(c, code) => doosVan(c, code), bijLossen:(c, code) => bijLossen(c, pools(c).map[code]), advies:(c, code) => advies(c, pools(c).map[code]), eenheid:eenheidVan, geheugen:code => geh1(code), zetGeheugen:(code, rec) => { const cat = Object.assign({}, CAT); cat['zz-' + code] = Object.assign({ sub:code, name:code, ean:'', qty:'' }, rec); indexCatalog(cat); wisCache(); }, zetBlob:(pad, blob) => { BLOBS[pad] = blob; }, zetInkoop:o => { INKOOPC = { t:Date.now(), o, ob:null }; }, inkoopOpen, inkoopToepassen, inkoopTekst, poRoute, verschilBesluit, pakbonZeker, zoekBestaand, naarPrullenbak, containerVerwijderen, containerTerugzetten, samenvoegen, prullen:() => PRULLEN, dubbelVan:c => dubbelVan(c), kopieContainer, vulRegels, ocrOpschonen, excelResultaat, koppelKleur, zetProduct:p => { LIVEP[p.productcode] = p; liveToevoegen(p); }, alleLeveranciers, isVast:(c, r) => isVast(c, r), leesBestand, pakbonnenBulk, levKort, heeftProduct:c => !!P[c], leesControle:t => { const res = leesPakbonTekst(t); const c = ensureData({ id:-9, leverancier:res.lev, status:'concept', data:{} }); vulRegels(c, res.docs[0], res, 'test.txt', 'plak', t); return Object.assign(pakbonControle(c), { lev:res.lev }); }, pakbonControle, koppelMaat, voorDaan, statusBalkTest:c => statusBalk(c, voortgang(c)), alias:() => ALIAS, koppel, koppelInkoopMet, herkoppelRegels, leerZeker, leesPakbonTekst2:(t) => leesPakbonTekst(t), isGeenProduct, aantalNakijken, punten, ensureData, pdfTekst, leesPakbonTekst, losMoment, TEL, wisCache, pools, voortgang, planning, wijzer, rerender, adviesKern, leegEerder, wist:() => { PLAN = null; wisCache(); }, cont:() => CONT, home:() => !document.getElementById('wijzerbox') && !document.querySelector('.kwacht') };
+window.CP_TEST = { zetEtaAuto:c => zetEtaAuto(c), plusDagen:(d, n) => plusDagen(d, n), labelLijst:c => labelLijst(c), maakLabels:(c, l) => maakLabels(c, l), zetBestandKlaar:fn => { bestandKlaar = fn; }, testStil:() => { window.__saves = 0; save = () => { window.__saves++; }; bewaarContainer = async () => { window.__saves++; return null; }; laadGeenPlek = async () => {}; }, zetGeenPlek:m => { GEENPLEK = m; }, sppVan, herkomst, isEU, perLevVan, invulCodes:c => invulCodes(c), lossenIngevuld:code => lossenIngevuld(code), doosVan:(c, code) => doosVan(c, code), bijLossen:(c, code) => bijLossen(c, pools(c).map[code]), advies:(c, code) => advies(c, pools(c).map[code]), eenheid:eenheidVan, geheugen:code => geh1(code), zetGeheugen:(code, rec) => { const cat = Object.assign({}, CAT); cat['zz-' + code] = Object.assign({ sub:code, name:code, ean:'', qty:'' }, rec); indexCatalog(cat); wisCache(); }, zetBlob:(pad, blob) => { BLOBS[pad] = blob; }, zetInkoop:o => { INKOOPC = { t:Date.now(), o, ob:null }; }, inkoopOpen, inkoopToepassen, inkoopTekst, poRoute, verschilBesluit, pakbonZeker, zoekBestaand, naarPrullenbak, containerVerwijderen, containerTerugzetten, samenvoegen, prullen:() => PRULLEN, dubbelVan:c => dubbelVan(c), kopieContainer, vulRegels, ocrOpschonen, excelResultaat, koppelKleur, zetProduct:p => { LIVEP[p.productcode] = p; liveToevoegen(p); }, alleLeveranciers, isVast:(c, r) => isVast(c, r), leesBestand, pakbonnenBulk, levKort, heeftProduct:c => !!P[c], leesControle:t => { const res = leesPakbonTekst(t); const c = ensureData({ id:-9, leverancier:res.lev, status:'concept', data:{} }); vulRegels(c, res.docs[0], res, 'test.txt', 'plak', t); return Object.assign(pakbonControle(c), { lev:res.lev }); }, pakbonControle, koppelMaat, voorDaan, statusBalkTest:c => statusBalk(c, voortgang(c)), alias:() => ALIAS, koppel, koppelInkoopMet, herkoppelRegels, leerZeker, leesPakbonTekst2:(t) => leesPakbonTekst(t), isGeenProduct, aantalNakijken, punten, ensureData, pdfTekst, leesPakbonTekst, losMoment, TEL, wisCache, pools, voortgang, planning, wijzer, rerender, adviesKern, leegEerder, wist:() => { PLAN = null; wisCache(); }, cont:() => CONT, home:() => !document.getElementById('wijzerbox') && !document.querySelector('.kwacht') };
 window.addEventListener('afterprint', () => document.body.classList.remove('printing'));
 function rerender(){
   const y = window.scrollY;
@@ -2930,10 +3041,12 @@ function zoekBestaand(res, d, text, bestandsnaam){
   const lk = levKort(res.lev || ''), zelfdeLev = x => !res.lev || levKort(x.leverancier || '') === lk || !x.leverancier;
   const cn = d.container || (String(bestandsnaam || '').toUpperCase().match(/[A-Z]{3}U\d{7}/) || [])[0];
   let x = cn && CONT.find(k => k.containernummer === cn);
-  if(x) return { c:x, reden:'zelfde containernummer ' + cn };
+  if(x) return { c:x, reden:'zelfde containernummer ' + cn, nummer:true };
+  x = cn && CONT.find(k => k.containernummer && (k.containernummer.match(/[A-Z]{3}U\d{7}/g) || []).length > 1 && k.containernummer.includes(cn));
+  if(x) return { c:x, reden:'bevat containernummer ' + cn + ' (kaart met meer nummers, wordt gesplitst)', nummer:true, split:true };
   const kan = k => !cn || !k.containernummer;   // dezelfde ref of PO telt alleen als de bestaande container nog geen (ander) nummer heeft
   x = res.ref && CONT.find(k => k.pakbon_ref === res.ref && zelfdeLev(k) && kan(k));
-  if(x) return { c:x, reden:'zelfde pakbon-ref ' + res.ref };
+  if(x) return { c:x, reden:'zelfde pakbon-ref ' + res.ref, aanvullen:!!(cn && !x.containernummer) };
   const po = [...new Set([].concat(res.po || [], CPLEZER.zoekPO(String(text || '') + ' ' + String(bestandsnaam || ''))))];
   if(po.length){ x = CONT.find(k => zelfdeLev(k) && k.leverancier && kan(k) && [...CPLEZER.posVan(k)].some(p => po.includes(p))); if(x) return { c:x, reden:'zelfde PO ' + po.filter(p => CPLEZER.posVan(x).has(p)).join(', ') }; }
   return null;
@@ -4375,19 +4488,29 @@ function excelResultaat(ex){
   res.levKandidaten = h.kandidaten;
   res.ref = zoek1(ex.tekst, /INVOICE\s*No\.?\s*:?\s*([A-Z0-9][\w\/-]*)/i) || ex.po[0] || null;
   res.po = ex.po;
-  res.regels = g.regels.map(x => {
-    const dozen = Number.isInteger(x.colli) && x.colli > 0 && x.colli < x.totaal;
-    const r = pbRegel(x.code || pakbonCode(x.oms, ''), x.oms || x.code, x.totaal, dozen ? Math.ceil(x.totaal / x.colli - 1e-9) : 1,
+  const mapRegel = x => {
+    const dozen = x.colli > 0 && x.colli < x.totaal;   // ook halve dozen (2,5 colli): naar boven afgerond, het documenttotaal blijft het totaal
+    // geen codekolom: de eerste cel is de code zoals de leverancier die schrijft ("ST105-BLUE-17"), nooit afgekapt; een kaal getal (28300501.0) is geen Picqer-code: dan de EAN/code uit de omschrijving
+    let code = x.code, oms = x.oms;
+    if(!code && oms && /^[A-Za-z0-9][\w.\/-]*$/.test(oms.trim()) && /\d/.test(oms)){ code = oms.trim(); oms = [oms, x.extra].filter(Boolean).join(' '); }
+    const ean = String(code || '').replace(/\.0+$/, '').match(/^\d{5,9}$/) && String(x.extra || oms || '').trim().match(/^(\d{5,14})(?!\d)/);
+    if(ean){ oms = (String(code) + ' ' + (x.extra || oms || '')).replace(/\s+/g, ' ').trim(); code = ean[1]; }
+    const r = pbRegel(code || pakbonCode(oms, ''), oms || code, x.totaal, dozen ? Math.ceil(x.totaal / x.colli - 1e-9) : 1,
       { bruto_per:x.bruto != null && x.colli > 0 ? afr(x.bruto / x.colli) : null });
-    if(dozen){ r.aantal = x.colli; if(x.totaal % x.colli) r.inhoud_wisselt = true; }
+    if(dozen){ r.aantal = Math.ceil(x.colli - 1e-9); if(x.totaal % x.colli) r.inhoud_wisselt = true; }
     if(x.pallets) r.pallets = x.pallets;
     if(x.po) r.po = x.po;
+    if(x.po_verdeling){ r.po_verdeling = x.po_verdeling; r.remarks = x.remarks; }
     return r;
-  });
+  };
+  res.regels = g.regels.map(mapRegel);
   res.totaal_stuks = g.totaal_stuks; res.totaal_eenheden = g.totaal_eenheden;
   if(ex.genegeerd.length) res.notities.push('Tabbladen niet meegeteld: ' + ex.genegeerd.map(x => x.naam + ' (' + x.reden + ')').join(' · ') + '.');
   res.verzonden = docDatum(ex.tekst); res.profiel = 'excel';
-  res.docs = [{ container:ex.containers.length === 1 ? ex.containers[0] : null, regels:res.regels, totaal_stuks:g.totaal_stuks, totaal_eenheden:g.totaal_eenheden }];
+  res.docs = ex.perContainer
+    ? ex.perContainer.map(t => { const rg = t.regels.map(mapRegel); rg.forEach(r => { r.container = t.container; }); return { container:t.container, regels:rg, totaal_stuks:t.totaal_stuks, totaal_eenheden:t.totaal_eenheden, po:t.po }; })
+    : [{ container:ex.containers.length === 1 ? ex.containers[0] : null, regels:res.regels, totaal_stuks:g.totaal_stuks, totaal_eenheden:g.totaal_eenheden }];
+  if(ex.perContainer){ res.regels = [].concat(...res.docs.map(d => d.regels)); res.containers = ex.perContainer.map(t => t.container); }
   return res;
 }
 // foto-OCR: kop/adres/fax/bank, specificaties en regels met totaal 0 worden nooit een productregel
@@ -4563,7 +4686,7 @@ function vulRegels(c, doc, kop, bestand, methode, text){
     andere_containers:(kop.docs || []).map(d => d.container).filter(x => x && x !== doc.container) };
   if((kop.ocrWeg || []).length) c.data.pakbon.ocr_weg = kop.ocrWeg.slice(0, 40);
   c.data.pakbon_ruw = (methode === 'ocr' || !c.data.regels.length) ? String(text || '').slice(0, 15000) : '';
-  if(kop.verzonden){ c.data.verzonden = kop.verzonden.datum; c.data.verzonden_bron = kop.verzonden.bron; }
+  if(kop.verzonden){ c.data.verzonden = kop.verzonden.datum; c.data.verzonden_bron = kop.verzonden.bron; c.data.pakbon_datum = kop.verzonden.datum; }
   const po = [...new Set([].concat(kop.po || [], CPLEZER.zoekPO(String(text || '') + ' ' + String(bestand || ''))))];
   if(po.length) c.data.po_gevonden = po;
   if(!vast.length) c.data.verdeling = {};   // niets vast: schoon beginnen; met vaste regels blijven verdelingen en akkoorden zoals ze zijn
@@ -4623,7 +4746,7 @@ function zetLosMoment(c, lm){
   return oud !== sig();
 }
 // doorlooptijd verzenddatum → losdatum, geleerd per leverancier uit containers met een vaste losdatum
-const ETA_STANDAARD = 42;
+const ETA_STANDAARD = 56;   // 8 weken na de documentdatum zolang er geen eigen doorlooptijd van de leverancier is (Daan 07-12)
 const dagenTussen = (a, b) => Math.round((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / 864e5);
 const plusDagen = (d, n) => { const x = new Date(d + 'T12:00:00'); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
 function doorloopVan(lev){
@@ -4712,8 +4835,14 @@ async function pakbonnenBulk(files){
         const gevonden = zoekBestaand(res, d, text, f.name);
         let bestaat = null;
         if(gevonden){
-          const k = await bijwerkKeuze(gevonden.c, naam, gevonden.reden);
+          // containernummer = identiteit: bestaat het nummer al (of mist het alleen op de kaart), dan altijd bijwerken, nooit een tweede kaart; het nieuwste document wint
+          const oud = gevonden.c.data && gevonden.c.data.pakbon_datum, nieuw = res.verzonden && res.verzonden.datum;
+          if((gevonden.nummer || gevonden.aanvullen) && oud && nieuw && nieuw < oud){
+            log(naam + ': oudere versie (' + nieuw + ') dan wat er staat (' + oud + '), overgeslagen.', 'muted'); continue;
+          }
+          const k = (gevonden.nummer || gevonden.aanvullen) ? 'bijwerken' : await bijwerkKeuze(gevonden.c, naam, gevonden.reden);
           if(k === 'bijwerken') bestaat = gevonden.c;
+          if(bestaat && gevonden.split && d.container){ bestaat.containernummer = d.container; log(cNaam(bestaat) + ': kaart met meer containernummers gesplitst, deze kaart houdt alleen ' + d.container + '.', 'ok'); }
         }
         let c = bestaat, bijgewerkt = null;
         if(!c){

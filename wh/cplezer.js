@@ -91,6 +91,7 @@ function schoonOcr(regels){
     if(!(totaal > 0) && !(aantal > 0)){ zeg(totaal === 0 || aantal === 0 ? 'totaal 0' : 'geen aantal'); return; }
     if(totaal === 0){ zeg('totaal 0'); return; }
     if(!txt(code) && !(aantal > 0)){ zeg('geen code en geen aantal'); return; }
+    if(r.serie && aantal > 0 && totaal > 0){ kept.push(Object.assign({}, r, { ocr:true, nakijken:true })); return; }   // rij met reeks palletnummers: aantallen kloppen, alleen de code is onleesbaar
     if(!codeGeloofwaardig(code) && (!oms || norm(oms) === norm(code) || oms.length < 12 || !/\d/.test(oms))){ zeg('geen code'); return; }
     kept.push(Object.assign({}, r, { ocr:true }));
   });
@@ -130,6 +131,7 @@ function leesTab(rijen){
   let hi = -1, kop = null, kopCellen = null;
   for(let i = 0; i < Math.min(rijen.length, 60) && hi < 0; i++){
     for(const dubbel of [false, true]){
+      if(dubbel && geldigeKop(rolMap(koptekstRij(rijen, i + 1, false)))) continue;   // de volgende rij is zelf al een volledige kop: niet met de rij erboven samenvoegen
       const cel = koptekstRij(rijen, i, dubbel), m = rolMap(cel);
       if(geldigeKop(m)){ hi = i + (dubbel ? 1 : 0); kop = m; kopCellen = cel; break; }
     }
@@ -139,6 +141,7 @@ function leesTab(rijen){
   if(kop.code !== undefined && /^commodity/.test(norm(kopCellen[kop.code])) && kop.oms === undefined && !txt(kopCellen[kop.code + 1])) kop.oms = kop.code + 1;
   const res = { regels:[], totaal_stuks:null, totaal_eenheden:null, po:[], kopRij:hi, kolommen:kop };
   const som = () => res.regels.reduce((a, r) => a + (r.totaal || 0), 0);
+  let groepPO = null;
   for(let i = hi + 1; i < rijen.length; i++){
     const rij = rijen[i] || [];
     const cellen = rij.map(txt).filter(Boolean);
@@ -157,6 +160,8 @@ function leesTab(rijen){
     let code = kop.code !== undefined ? txt(rij[kop.code]) : '', oms = kop.oms !== undefined ? txt(rij[kop.oms]) : '';
     let po = kop.po !== undefined ? poVanCel(rij[kop.po]) : null;
     if(code && /^(20\d\d)\s*[-–]\s*\d{6}$/.test(code)){ if(!po) po = poVanCel(code); code = ''; }   // een PO-nummer is nooit een productcode
+    if(qty == null && cellen.length){ const pp = zoekPO(cellen.join(' ')); if(pp.length) groepPO = pp[0]; }   // PO als kopregel boven een groep ("1. BANISTERS (PO2026-002347, …)")
+    if(!po && qty != null && qty > 0 && groepPO) po = groepPO;
     if(!code && !oms){
       // totaalrij zonder woord "total": QTY · CTNS · PLT · … die precies de som van de regels is
       if(qty != null && qty > 0 && res.regels.length && Math.abs(qty - som()) < 0.5){
@@ -166,10 +171,21 @@ function leesTab(rijen){
       continue;
     }
     if(qty == null || qty <= 0) continue;                                         // tussenkopjes, lege aantallen
-    const regel = { code, oms, totaal:qty, colli:kop.colli !== undefined ? getal(rij[kop.colli]) : null, pallets:kop.pallets !== undefined ? getal(rij[kop.pallets]) : null,
+    // cellen tussen omschrijving en aantallen zonder eigen koptekst (Ningbo: "fixture black", EAN "5601570700625")
+    const eindK = Math.min.apply(null, [kop.colli, kop.totaal, kop.pallets].filter(x => x !== undefined).concat([rij.length]));
+    const extra = kop.oms !== undefined ? rij.slice(kop.oms + 1, eindK).map(txt).filter(Boolean).join(' ') : '';
+    const regel = { extra, code, oms, totaal:qty, colli:kop.colli !== undefined ? getal(rij[kop.colli]) : null, pallets:kop.pallets !== undefined ? getal(rij[kop.pallets]) : null,
       bruto:kop.bruto !== undefined ? getal(rij[kop.bruto]) : null, netto:kop.netto !== undefined ? getal(rij[kop.netto]) : null, cbm:kop.cbm !== undefined ? getal(rij[kop.cbm]) : null, po, rij:i };
+    // opmerkingen zonder PO-kolom: "50pcs from PO#2639, 26pcs from PO#2790" = verdeling over PO's; anders de PO uit de opmerking
+    const opm = rij.map(txt).filter(x => /\bPO\s*#/i.test(x)).join(' ');
+    if(opm){
+      const v = []; let mm; const rx = /(\d+)\s*pcs\s*from\s*PO\s*#?\s*(?:(20\d\d)\s*-\s*)?(\d{3,6})/gi;
+      while((mm = rx.exec(opm))) v.push({ po:poNorm(mm[2] || '2026', mm[3]), aantal:+mm[1] });
+      if(v.length > 1 || (v.length === 1 && v[0].aantal !== qty)){ regel.po_verdeling = v; regel.po = v.map(x => x.po).join(' + '); regel.remarks = opm.replace(/\s+/g, ' '); }
+      else if(!po){ const x = zoekPO(opm); if(x.length) regel.po = x[0]; }
+    }
     res.regels.push(regel);
-    if(po && !res.po.includes(po)) res.po.push(po);
+    (regel.po_verdeling ? regel.po_verdeling.map(x => x.po) : (regel.po ? [regel.po] : [])).forEach(x => { if(!res.po.includes(x)) res.po.push(x); });
   }
   return res.regels.length ? res : null;
 }
@@ -184,8 +200,18 @@ function leesExcelKoppen(sheets){
   });
   const prio = p => RX_PAKLIJST.test(p.naam) ? 0 : RX_INVOICE.test(p.naam) ? 2 : 1;
   geparsed.sort((a, b) => prio(a) - prio(b));
-  const gekozen = geparsed[0] || null;
-  if(gekozen) geparsed.slice(1).forEach(p => {
+  // meerdere paklijst-tabbladen met elk een eigen containernummer (Selected: PL-1, PL-2): één container per nummer
+  const contVan = naam => { const sh = (sheets || []).find(x => x.naam === naam); return [...new Set(((sh && sh.rijen) || []).map(r => (r || []).map(txt).filter(Boolean).join(' ')).join('\n').match(/\b[A-Z]{3}U\d{7}\b/g) || [])]; };
+  const pakTabs = geparsed.filter(p => RX_PAKLIJST.test(p.naam)).map(p => ({ p, c:contVan(p.naam) })).filter(x => x.c.length === 1);
+  let perContainer = null, gekozen = geparsed[0] || null, rest = geparsed.slice(1);
+  if(pakTabs.length >= 2 && new Set(pakTabs.map(x => x.c[0])).size === pakTabs.length){
+    perContainer = pakTabs.map(x => ({ container:x.c[0], naam:x.p.naam, regels:x.p.regels, totaal_stuks:x.p.totaal_stuks, totaal_eenheden:x.p.totaal_eenheden, po:x.p.po }));
+    const ps = pakTabs.map(x => x.p), alle = [].concat(...ps.map(p => p.regels));
+    gekozen = Object.assign({}, ps[0], { naam:ps.map(p => p.naam).join(' + '), regels:alle, po:[...new Set([].concat(...ps.map(p => p.po)))],
+      totaal_stuks:ps.every(p => p.totaal_stuks != null) ? ps.reduce((a, p) => a + p.totaal_stuks, 0) : null, totaal_eenheden:ps.every(p => p.totaal_eenheden != null) ? ps.reduce((a, p) => a + p.totaal_eenheden, 0) : null });
+    rest = geparsed.filter(p => !ps.includes(p));
+  }
+  if(gekozen) rest.forEach(p => {
     const A = new Set(gekozen.regels.map(sig)), B = p.regels.map(sig), gelijk = B.filter(x => A.has(x)).length;
     genegeerd.push({ naam:p.naam, reden:gelijk / Math.max(1, Math.min(A.size, B.length)) >= 0.8 ? 'zelfde regels als tabblad "' + gekozen.naam + '"' + (RX_INVOICE.test(p.naam) ? ' (invoice)' : '') : 'ander tabblad (' + p.regels.length + ' regels), niet meegeteld om dubbel tellen te voorkomen' });
   });
@@ -193,7 +219,7 @@ function leesExcelKoppen(sheets){
   const alle = (sheets || []).map(s => (s.rijen || []).map(r => (r || []).map(txt).filter(Boolean).join(' ')).join('\n')).join('\n');
   const conts = [...new Set(alle.match(/\b[A-Z]{3}U\d{7}\b/g) || [])];
   const po = [...new Set([].concat(gekozen ? gekozen.po : [], zoekPO(alle)))];
-  return { gekozen, genegeerd, kopTekst, containers:conts, po, tekst:alle };
+  return { gekozen, genegeerd, kopTekst, containers:conts, po, tekst:alle, perContainer };
 }
 
 /* ---------- Mogelijk dubbel ---------- */
