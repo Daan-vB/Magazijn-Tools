@@ -53,7 +53,7 @@ const MAGAZIJN = Number(Deno.env.get("PICQER_WAREHOUSE") || "3857");
 const BASIS = Deno.env.get("PICQER_BASE") || (DOMEIN ? "https://" + (DOMEIN.includes(".") ? DOMEIN : DOMEIN + ".picqer.com") + "/api/v1" : "");
 const HERKOMST = ["https://daan-vb.github.io"];
 const UA = "IVOL Warehouse (github.com/Daan-vB/Magazijn-Tools)";
-const VERSIE = "2026-11-22.2";   // bij elke wijziging ophogen: actie "versie" laat zien wat er live staat
+const VERSIE = "2026-12-07.1";   // bij elke wijziging ophogen: actie "versie" laat zien wat er live staat
 const PROJECT_REF = "jarbgetbwkjtxwtcfwmq";   // token-controle alleen voor ons project (Palletlabels)
 const EIGEN_PROJECT = (Deno.env.get("SUPABASE_URL") || "").startsWith("https://" + PROJECT_REF + ".supabase.co");
 const BEHEER_ACTIES = ["status", "catalogus", "locaties", "locatielijst", "bestellingen", "gepickt"];   // alleen deze lees-acties met het Supabase-token (gepickt: Daan 22-11)
@@ -87,25 +87,38 @@ const wacht = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Alleen project jarbgetbwkjtxwtcfwmq en alleen de functie picqer. Het token wordt nooit gelogd of bewaard: alleen de sha-256 ervan staat
 // 10 min in het geheugen van deze functie, zodat niet elke aanroep Supabase opnieuw hoeft te vragen. Een fout of verlopen token = 401.
 const BEHEER_OK = new Map<string, number>();
+const BEHEER_LAATST = new Map<string, number>();   // laatste keer dat Supabase het token goedkeurde (grace bij een storing van api.supabase.com)
 async function metBeheer(tok: string): Promise<boolean> {
   if (!EIGEN_PROJECT || !/^[\w.-]{20,400}$/.test(tok)) return false;
   const h = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tok))))
     .map((b) => b.toString(16).padStart(2, "0")).join("");
   if ((BEHEER_OK.get(h) || 0) > Date.now()) return true;
-  try {
-    const r = await fetch("https://api.supabase.com/v1/projects/" + PROJECT_REF + "/functions/picqer", {
-      method: "GET",
-      headers: { Authorization: "Bearer " + tok, Accept: "application/json", "User-Agent": UA },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (r.status !== 200) { await r.body?.cancel(); return false; }
-    const f = await r.json().catch(() => ({}));
-    if (f?.slug !== "picqer") return false;
-  } catch (_e) {
-    return false;
+  // Alleen 401/403/404 van Supabase betekent "token klopt niet". Een storing (5xx, time-out, DNS) is geen afwijzing: één nieuwe poging,
+  // daarna geldt de laatste goedkeuring nog 6 uur (07-12: de nachtelijke verversing stopte midden in de run met 401 door zo'n storing).
+  let afgekeurd = false, goed = false;
+  for (let poging = 1; poging <= 2 && !goed && !afgekeurd; poging++) {
+    try {
+      const r = await fetch("https://api.supabase.com/v1/projects/" + PROJECT_REF + "/functions/picqer", {
+        method: "GET",
+        headers: { Authorization: "Bearer " + tok, Accept: "application/json", "User-Agent": UA },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (r.status === 200) {
+        const f = await r.json().catch(() => ({}));
+        if (f?.slug === "picqer") goed = true; else afgekeurd = true;
+      } else {
+        await r.body?.cancel();
+        if ([401, 403, 404].includes(r.status)) afgekeurd = true; else if (poging < 2) await wacht(1500);
+      }
+    } catch (_e) {
+      if (poging < 2) await wacht(1500);
+    }
   }
+  if (afgekeurd) { BEHEER_LAATST.delete(h); return false; }
+  if (!goed) return (BEHEER_LAATST.get(h) || 0) > Date.now() - 6 * 3600e3;
   if (BEHEER_OK.size > 20) BEHEER_OK.clear();
   BEHEER_OK.set(h, Date.now() + 10 * 60_000);
+  BEHEER_LAATST.set(h, Date.now());
   return true;
 }
 
@@ -210,7 +223,7 @@ async function vandaag() {
 async function producten(idsTxt: string) {
   const ids = [...new Set(String(idsTxt || "").split(",").map((x) => parseInt(x, 10)).filter((x) => x > 0))].slice(0, 150);
   if (!ids.length) throw new Fout("Geen producten gevraagd", 400);
-  const lijst = await perStuk(ids, 4, (id) => bewaard("p:" + id, 120, async () => {
+  const lijst = await perStuk(ids, 4, (id) => bewaard("p2:" + id, 120, async () => {
     const [p, locs] = await Promise.all([pq("products/" + id), pq("products/" + id + "/locations")]);
     return {
       id,
@@ -221,6 +234,9 @@ async function producten(idsTxt: string) {
       abc: p.analysis_abc_classification || "",
       perDag: p.analysis_pick_amount_per_day ?? null,
       vw: (Array.isArray(p.stock) ? p.stock : []).map((x: any) => [x.idwarehouse, Number(x.stock) || 0]),
+      // de stand zoals Picqer hem toont, per magazijn: [magazijn, voorraad, beschikbaar (freestock), gereserveerd, waarvan backorders, waarvan picklijsten]
+      vws: (Array.isArray(p.stock) ? p.stock : []).map((x: any) => [x.idwarehouse, Number(x.stock) || 0, Number(x.freestock) || 0, Number(x.reserved) || 0,
+        Number(x.reservedbackorders) || 0, Number(x.reservedpicklists) || 0]),
       loc: (Array.isArray(locs) ? locs : []).map((l: any) => {
         const s = l.stock_for_product || {};
         return {
@@ -246,7 +262,10 @@ async function catalogus(vanTxt: string) {
     (Array.isArray(r) ? r : []).forEach((p: any) => {
       const st = (w: number) => { const x = (p.stock || []).find((s: any) => Number(s.idwarehouse) === w); return x ? Number(x.stock) || 0 : 0; };
       const hm = st(MAGAZIJN), vst = st(VST);
-      if (hm > 0 || vst > 0) rijen.push([p.idproduct, p.productcode, hm, vst, p.analysis_abc_classification || "", p.analysis_pick_amount_per_day ?? null]);
+      const mx = (p.stock || []).find((s: any) => Number(s.idwarehouse) === MAGAZIJN);
+      // 7e en 8e waarde: beschikbaar (freestock) en gereserveerd van het hoofdmagazijn, precies zoals Picqer ze toont
+      const hmr = mx ? Number(mx.reserved) || 0 : 0, hmv = mx ? Number(mx.freestock) || 0 : 0;
+      if (hm > 0 || vst > 0 || hmr > 0) rijen.push([p.idproduct, p.productcode, hm, vst, p.analysis_abc_classification || "", p.analysis_pick_amount_per_day ?? null, hmv, hmr]);
     });
   });
   return { van, volgende: van + 1000, klaar, rijen };

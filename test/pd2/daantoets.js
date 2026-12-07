@@ -721,6 +721,16 @@ function check(d, regel, waar, x){
       && /ETA_STANDAARD = 56/.test(h) && /parseWallaceOcr/.test(h) && /CONTAINER\\s\*\\\/\\s\*SEAL/.test(h) && /groepPO/.test(lz) && /po_verdeling/.test(lz) && /honorchain\|twinco/.test(h) && /id:'chuanyu'/.test(h) && /haijie\|fanda/.test(h)
       && fs.existsSync(path.join(__dirname, 'containernummer.js')) && fs.existsSync(path.join(__dirname, 'pakbonset.js')), '');
   }
+  /* ---------- D86: VASTE REGEL verdeling rekent met de stand van Picqer (Daan 07-12) ---------- */
+  if(doe('D86')){
+    const h = fs.readFileSync(path.join(__dirname, '..', '..', 'containerplanning.html'), 'utf8'), fx = fs.readFileSync(path.join(__dirname, '..', '..', 'supabase', 'functions', 'picqer', 'index.ts'), 'utf8');
+    const fe = (h.match(/function feiten\(code\)\{[\s\S]*?\n\}/) || [''])[0], kaart = (h.match(/function verdeelKaart[\s\S]*?\n\}\n/) || [''])[0], tv = (h.match(/function tabVerdeling[\s\S]*?\n\}\n/) || [''])[0];
+    check('D86', '§1 VASTE REGEL stand van Picqer (Daan 07-12): de verdeling toont en gebruikt per product wat Picqer zegt (voorraad hier, beschikbaar, gereserveerd, VST) LIVE via het tussenstation; kan dat niet: de laatste verversing met datum en tijd en een rode melding na 36 uur, nooit stil terugvallen; vrij = beschikbaar; hier na levering = beschikbaar + wat deze container hier neerzet; al opgeboekte stuks tellen niet dubbel; de import in tabel producten telt niet meer; de nachtelijke verversing bewaart de stand (wh-stand) en probeert opnieuw',
+      /standVan\(code\)/.test(fe) && !/voorraad_hm|vrij_hm|voorraad_vst/.test(fe) && /standRegel\(pl\.order\)/.test(tv) && /36 \* 36e5/.test(h) && /var\(--bad\)/.test((h.match(/function standRegel[\s\S]*?\n\}/) || [''])[0])
+      && /beschikbaar <b>/.test(kaart) && /const na = f\.vrij - vbU \+ hierU \+ boU/.test(kaart) && /function voorgeboekt\(/.test(h) && /f\.vrij - vb \+ eerder\.hier/.test(h) && /liveStandOpen\(\+m\[1\]\)/.test(h)
+      && /vws:/.test(fx) && /\[2, 3\]|\[401, 403, 404\]/.test(fx) && /BEHEER_LAATST/.test(fx) && /wh-stand/.test(fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'ververs', 'ververs.py'), 'utf8')) && /30 12 \* \* \*/.test(fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'ververs.yml'), 'utf8'))
+      && fs.existsSync(path.join(__dirname, 'containerstand.js')), '');
+  }
   /* ---------- schrijven: alles onderschept, productcode heilig ---------- */
   if(doe('D1')) check('D1', '§1 Picqer alleen lezen: 0 geblokkeerde schrijfpogingen, geen aanroep van het tussenstation', T.blocked.length === 0, JSON.stringify(T.blocked.slice(0, 3)));
   console.log('\nINFO ' + info.join('\nINFO '));

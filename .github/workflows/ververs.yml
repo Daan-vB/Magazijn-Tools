@@ -4,9 +4,13 @@
 name: Ververs verkoop, voorraad en locaties
 on:
   schedule:
-    # GitHub kent geen tijdzone: beide kloktijden (zomer- en wintertijd); de tweede run doet niets (--zacht)
+    # GitHub kent geen tijdzone: beide kloktijden (zomer- en wintertijd) en daarna drie herkansingen (07-12: de nachtrun brak af op een
+    # tijdelijke storing). Na een gelukte ververs doen de volgende kloktijden niets (--zacht: 20 uur rust, na een mislukte 1 uur)
     - cron: '30 3 * * *'
     - cron: '30 4 * * *'
+    - cron: '30 6 * * *'
+    - cron: '30 9 * * *'
+    - cron: '30 12 * * *'
   workflow_dispatch:
     inputs:
       alleen:
@@ -31,7 +35,7 @@ jobs:
       - name: Nederlandse tijd
         run: |
           # alleen ter info in het log. Geen uurfilter meer: GitHub start geplande runs soms uren te laat (24-11: 8-10 uur) en
-          # een filter op 05/06 uur sloeg dan alles over. Dubbel werk voorkomt --zacht (minder dan 4 uur na de vorige ververs: niets doen).
+          # een filter op 05/06 uur sloeg dan alles over. Dubbel werk voorkomt --zacht (gelukte ververs in de laatste 20 uur: niets doen).
           echo "Nederlandse tijd nu: $(TZ=Europe/Amsterdam date '+%H:%M')"
       - name: Verversen
         run: |

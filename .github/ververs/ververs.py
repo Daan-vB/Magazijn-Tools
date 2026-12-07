@@ -101,9 +101,12 @@ def fn(actie, params=None, pogingen=8):
             except Exception:
                 j = {}
             laatste = f"{actie}: HTTP {e.code} {(j.get('fout') or t)[:160]}"
-            if e.code in (400, 401, 403, 404) and not j.get("wacht"):
+            # 401 met code "beheer" = het tussenstation kon Supabase niet bereiken om het token te controleren (storing): wachten en
+            # opnieuw, niet meteen stoppen (07-12: de nachtrun brak midden in de run af met 401). Alleen bij inloggen (pogingen<=3) direct door.
+            tijdelijk = e.code == 401 and j.get("code") != "koppelcode" and pogingen > 3 and n < 5
+            if e.code in (400, 401, 403, 404) and not j.get("wacht") and not tijdelijk:
                 raise RuntimeError(laatste)
-            sec = min(90, j.get("wachtSec") or 5 * n)
+            sec = min(90, j.get("wachtSec") or (30 * n if tijdelijk else 5 * n))
         except Exception as e:                                   # netwerk, time-out
             laatste = f"{actie}: {type(e).__name__} {str(e)[:120]}"
             sec = 5 * n
@@ -441,9 +444,13 @@ def voorraad():
     bestaand = cat_haal("wh-voorraad")
     oud = (bestaand or {}).get("data") or {}
     prod, van = [], 0                                           # [id, code, hm]
+    stand = {}                                                  # code -> [hm, vst, beschikbaar, gereserveerd]: zoals Picqer het toont
     while van < 100000:
         r = fn("catalogus", {"van": van})
         prod += [[x[0], x[1], x[2]] for x in r.get("rijen", []) if x[2] and x[2] > 0]
+        for x in r.get("rijen", []):
+            if len(x) >= 8 and x[1]:
+                stand[str(x[1]).lower()] = [int(x[2] or 0), int(x[3] or 0), int(x[6] or 0), int(x[7] or 0)]
         if r.get("klaar"):
             break
         van = r.get("volgende", van + 1000)
@@ -451,6 +458,13 @@ def voorraad():
     if len(prod) < 500:
         raise RuntimeError(f"te weinig producten met voorraad ({len(prod)}): niets overschreven")
     log(f"Voorraad: {len(prod)} producten met voorraad in het Hoofdmagazijn")
+    # de stand per product (voorraad, VST, beschikbaar, gereserveerd) meteen bewaren: de verdeling in Containers rekent hiermee als live niet kan.
+    # Pas na de locatie-stap kan het mislukken; deze stand is dan al vers. Eerst controleren dat de nieuwe functie de kolommen levert.
+    if stand and len(stand) >= 500:
+        cat_zet("wh-stand", {"datum": iso_nu(), "bron": "picqer-live", "kolommen": ["voorraad", "vst", "beschikbaar", "gereserveerd"], "rows": stand})
+        log(f"Stand: {len(stand)} producten naar wh-stand")
+    else:
+        log("Stand: de catalogus gaf nog geen beschikbaar/gereserveerd (oude versie van het tussenstation); wh-stand niet bijgewerkt")
     per = {}                                                    # id -> locs
     open_ = [p[0] for p in prod]
     for ronde in (1, 2, 3):
@@ -509,15 +523,17 @@ def voorraad():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--alleen", default="verkoop,locaties,voorraad")
-    ap.add_argument("--zacht", action="store_true", help="overslaan als de vorige ververs minder dan 4 uur geleden was (nachtrun met twee kloktijden)")
+    ap.add_argument("--zacht", action="store_true", help="overslaan als de vorige ververs gelukt is in de laatste 20 uur (nachtrun met meerdere kloktijden)")
     a = ap.parse_args()
     stap = [s.strip() for s in a.alleen.split(",") if s.strip()]
     meta_rij = cat_haal("wh-ververs")
     meta = (meta_rij or {}).get("data") or {}
     if a.zacht and meta.get("t"):
         t = datetime.datetime.fromisoformat(meta["t"].replace("Z", "+00:00"))
-        if (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() < 4 * 3600:
-            log("Vorige ververs was minder dan 4 uur geleden: niets te doen.")
+        uren = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() / 3600
+        # meerdere kloktijden per nacht (GitHub start geplande runs soms uren te laat of niet): gelukt = 20 uur rust, mislukt = na 1 uur opnieuw
+        if uren < (1 if meta.get("fouten") else 20):
+            log(f"Vorige ververs was {uren:.0f} uur geleden{' (met fouten: nog te vers voor een nieuwe poging)' if meta.get('fouten') else ''}: niets te doen.")
             return
     # de nieuwe versie van het tussenstation moet live staan (inloggen met het Supabase-token, magazijnfilter bij bestellingen)
     with urllib.request.urlopen(urllib.request.Request(f"{SB}/functions/v1/picqer?actie=versie", headers={"apikey": KEY, "User-Agent": UA}), timeout=60) as x:

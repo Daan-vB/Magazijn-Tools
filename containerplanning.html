@@ -483,15 +483,109 @@ function indexBackorders(rows){
 
 // voorraad zonder plek ("geen specifieke locatie") per product, uit de Picqer-voorraad per locatie (catalog-rij wh-voorraad, alleen lezen).
 // Telt niet als pick-voorraad in het advies (09-11: KOKOS200NAT met 2.880 zonder plek gaf "pick is vol genoeg").
-let GEENPLEK = {}, GEENPLEK_DATUM = '';
+let GEENPLEK = {}, GEENPLEK_DATUM = '', VRDHM = {};
 async function laadGeenPlek(){
   try{
-    const r = await api('GET', 'catalog?key=eq.wh-voorraad&select=data'), d = r && r[0] && r[0].data, m = {};
-    ((d && d.rows) || []).forEach(x => { if(Array.isArray(x) && !x[1]){ const k = String(x[0] || '').toLowerCase(); m[k] = (m[k] || 0) + (num(x[2]) || 0); } });
-    GEENPLEK = m; GEENPLEK_DATUM = (d && d.datum) || '';
-  }catch(e){ GEENPLEK = {}; }
+    const r = await api('GET', 'catalog?key=eq.wh-voorraad&select=data'), d = r && r[0] && r[0].data, m = {}, h = {};
+    ((d && d.rows) || []).forEach(x => { if(Array.isArray(x)){ const k = String(x[0] || '').toLowerCase(); h[k] = (h[k] || 0) + (num(x[2]) || 0); if(!x[1]) m[k] = (m[k] || 0) + (num(x[2]) || 0); } });
+    GEENPLEK = m; VRDHM = h; GEENPLEK_DATUM = (d && d.datum) || '';
+  }catch(e){ GEENPLEK = {}; VRDHM = {}; }
 }
-const geenPlek = code => GEENPLEK[String(code || '').toLowerCase()] || 0;
+// voorraad op geen specifieke locatie: live uit Picqer als de stand live is (hm − wat op plekken ligt), anders uit de nachtelijke verversing
+const geenPlek = code => { const l = STAND.live[String(code || '').toLowerCase()]; if(l && standVers(l)) return l.geen || 0; return GEENPLEK[String(code || '').toLowerCase()] || 0; };
+
+/* ---------- stand per product zoals Picqer hem toont (07-12) ----------
+   Voorraad hier, beschikbaar (= wat Picqer "beschikbaar" noemt: voorraad min gereserveerd, backorders erbij), gereserveerd en VST komen
+   LIVE uit Picqer (tussenstation, alleen lezen) voor de producten van de geopende container. Kan dat niet (geen koppelcode, fout), dan geldt
+   de laatste nachtelijke verversing (catalog-rij wh-stand, anders wh-voorraad) MET datum en tijd, en een rode melding bij het advies als die
+   ouder is dan 36 uur. De import in tabel producten (05-11) telt hier nooit meer mee. */
+const STAND = { live:{}, snap:null, snapT:'', fout:'', t:0, bezig:null, probeer:0, mist:[], gevraagd:0 };
+const stKey = code => String(code || '').toLowerCase();
+const STAND_LIVE_MS = 3600e3;
+const standVers = l => !!l && Date.now() - l.t < STAND_LIVE_MS;
+async function laadStand(){
+  try{
+    const r = await api('GET', 'catalog?key=eq.wh-stand&select=data'), d = r && r[0] && r[0].data;
+    STAND.snap = d && d.rows && !Array.isArray(d.rows) ? d.rows : null; STAND.snapT = (d && d.datum) || '';
+  }catch(e){ STAND.snap = null; STAND.snapT = ''; }
+}
+function standVan(code){
+  const k = stKey(code), l = STAND.live[k];
+  if(standVers(l)) return l;
+  if(STAND.snap){ const x = STAND.snap[k]; return { hm:x ? x[0] : 0, vst:x ? x[1] : 0, vrij:x ? x[2] : 0, res:x ? x[3] : 0, t:Date.parse(STAND.snapT) || 0, bron:'ververs' }; }
+  if(GEENPLEK_DATUM) return { hm:VRDHM[k] || 0, vst:null, vrij:null, res:null, t:Date.parse(GEENPLEK_DATUM) || 0, bron:'voorraad' };
+  return { hm:0, vst:null, vrij:null, res:null, t:0, bron:'geen' };
+}
+// alle producten van de geopende container live opvragen: id via de index, daarna per 20 de actie producten (stand per magazijn)
+function liveStand(codes, vers){
+  if(STAND.bezig) return STAND.bezig;
+  if(!vers && Date.now() - STAND.probeer < 60000) return Promise.resolve(!STAND.fout);   // hooguit één keer per minuut, ook na een mislukking
+  STAND.probeer = Date.now();
+  const p = (async () => {
+    try{
+      if(!lvCode()) throw new Error('geen koppelcode op dit apparaat');
+      const lijst = [], mist = [];
+      await lvId('');   // bewaarde id-index (wh-hist-index)
+      let open_ = codes.filter(k => !LV.idx[stKey(k)]), off = 0;
+      for(let n = 0; open_.length && n < 40 && off !== null; n++){      // nieuwe producten: de id-index één keer doorlopen (niet per product)
+        const x = await lvVraag('idindex', { soort:'producten', offset:off, paginas:10 });
+        (x.lijst || []).forEach(([id, cd]) => { if(cd) LV.idx[String(cd).toLowerCase()] = +id; });
+        open_ = open_.filter(k => !LV.idx[stKey(k)]);
+        if(x.wachtSec) break; off = x.volgende === undefined ? null : x.volgende;
+      }
+      codes.forEach(k => { const id = LV.idx[stKey(k)]; if(id) lijst.push([id, k]); else mist.push(k); });
+      STAND.gevraagd = codes.length;
+      for(let i = 0; i < lijst.length; i += 20){
+        const r = await lvVraag('producten', { ids:lijst.slice(i, i + 20).map(x => x[0]).join(',') });
+        (r.producten || []).forEach(x => {
+          if(!Array.isArray(x.vws)) throw new Error('het tussenstation op Supabase geeft nog geen beschikbaar en gereserveerd (oude versie live)');
+          const w = id => x.vws.find(a => +a[0] === +id), m = w(r.magazijn) || [r.magazijn, 0, 0, 0, 0, 0], v = w(r.vst);
+          const opPlek = (x.loc || []).filter(l => l.w === null || l.w === undefined || +l.w === +r.magazijn).reduce((a, l) => a + (+l.v || 0), 0);
+          STAND.live[stKey(x.code)] = { hm:+m[1] || 0, vrij:+m[2] || 0, res:+m[3] || 0, resBo:+m[4] || 0, resPick:+m[5] || 0, vst:v ? +v[1] || 0 : 0, geen:Math.max(0, (+m[1] || 0) - opPlek), t:Date.now(), bron:'live' };
+        });
+      }
+      STAND.mist = mist; STAND.t = Date.now(); STAND.fout = '';
+      PLAN = wisCache();
+      return true;
+    }catch(e){ STAND.fout = e.message || 'geen antwoord'; return false; }
+  })();
+  STAND.bezig = p; p.then(() => { if(STAND.bezig === p) STAND.bezig = null; });
+  return p;
+}
+function liveStandOpen(id){
+  const c = CONT.find(k => k.id === id); if(!c) return;
+  const codes = pools(c).order.concat(pools(c).klaar || []);
+  const sig = () => STAND.t + '|' + STAND.fout;
+  const was = sig();
+  liveStand(codes).then(() => { if(sig() !== was && cur && /^#\/c\//.test(location.hash)) rerender(); });
+}
+// één melding bij de verdeling: live (groen), of de reden + laatste verversing met datum en tijd; rood als die ouder is dan 36 uur
+function standRegel(codes){
+  const vers = codes.filter(k => standVers(STAND.live[stKey(k)])).length;
+  const bl = BL.rows && !BL.fout;
+  const snapT = STAND.snapT || GEENPLEK_DATUM, tijd = Date.parse(snapT) || 0, oud = !tijd || Date.now() - tijd > 36 * 36e5;
+  const boOud = !bl ? (BO.map(r => r.geimporteerd_op).filter(Boolean).sort().pop() || '') : '';
+  const boTxt = bl ? '' : ' Backorders niet live' + (BL.fout ? ' (' + BL.fout + ')' : '') + ': laatste stand ' + (boOud ? fdt(boOud) : 'onbekend') + '.';
+  if(codes.length && vers === codes.length && !STAND.mist.length){
+    return `<div class="card" id="standregel" style="border-left:4px solid ${bl ? 'var(--ok)' : 'var(--bad)'}"><b>Voorraad live uit Picqer · ${esc(tijdTxt(STAND.t))}</b> <span class="small muted">(voorraad hier, beschikbaar, gereserveerd en VST van ${vers} producten${bl ? '' : ';' + esc(boTxt)})</span></div>`;
+  }
+  const reden = STAND.bezig ? 'wordt opgehaald…' : STAND.fout ? STAND.fout : vers ? vers + ' van ' + codes.length + ' producten gevonden' + (STAND.mist.length ? ' (' + STAND.mist.length + ' niet in Picqer gevonden)' : '') : 'nog niet opgehaald';
+  const bron = STAND.snap ? 'de nachtelijke verversing van ' + (snapT ? fdt(snapT) : 'onbekend') : (GEENPLEK_DATUM ? 'de voorraad per locatie van ' + fdt(GEENPLEK_DATUM) + ' (beschikbaar en VST zijn daar niet bij: beschikbaar = voorraad min backorders)' : 'geen stand');
+  if(oud && !STAND.bezig) return `<div class="card" id="standregel" style="border-left:4px solid var(--bad)"><b>Voorraad niet live (${esc(reden)}) en de laatste verversing is ouder dan 36 uur.</b> Het advies rekent met ${bron}: niet op vertrouwen. Controleer de koppeling met Picqer of start de verversing (Gegevens bijwerken).${esc(boTxt)}</div>`;
+  return `<div class="card" id="standregel" style="border-left:4px solid var(--warn, #e0a100)"><b>Voorraad niet live (${esc(reden)}).</b> Het advies rekent met ${bron}.${esc(boTxt)}</div>`;
+}
+// stuks die al uit deze container in Picqer zijn opgeboekt (gedeeltelijk opboeken) zitten al in de voorraad: niet nog eens meetellen als bestaande
+// voorraad. Alleen als de stand van na het opboeken is (live altijd; een verversing alleen als die later is dan het opboeken).
+function voorgeboekt(c, code, f){
+  const k = norm(code); let n = 0;
+  if(!c || c.status === 'gelost' || c.status === 'afgerond') return 0;   // na het lossen telt alleen de ontvangst zelf
+  ((c && c.data && c.data.voorboekingen) || []).forEach(v => {
+    const klok = v.t ? Date.parse(v.t) : v.datum ? Date.parse(v.datum + 'T23:59:59') : 0;
+    if(f && f.standBron !== 'live' && klok && (f.standT || 0) < klok) return;
+    (v.regels || []).forEach(r => { if(norm(r.code) === k) n += num(r.aantal) || 0; });
+  });
+  return n;
+}
 async function load(){
   setSync('laden…');
   MISSING = [];
@@ -509,7 +603,8 @@ async function load(){
       safe('todos', getAll('todos', 'select=*')),
       api('GET', 'catalog?key=eq.' + PRULLEN_KEY + '&select=data').catch(() => []),
       api('GET', 'catalog?key=eq.wh-verkoop-besteld-gem&select=data').then(r => { VKB = r && r[0] && r[0].data && r[0].data.gem ? r[0].data : null; }).catch(() => {}),
-      laadGeenPlek()   // voorraad op "geen specifieke locatie" (telt niet als pick-voorraad), tegelijk met de rest
+      laadGeenPlek(),   // voorraad op "geen specifieke locatie" (telt niet als pick-voorraad), tegelijk met de rest
+      laadStand()       // stand per product (voorraad, VST, beschikbaar, gereserveerd) van de laatste verversing
     ]);
     if(window.PDBRON && PDBRON.laadCp) await PDBRON.laadCp(true);   // productdata altijd lezen voor het advies (alleen bevestigde waarden), los van de schakelaar
     if(window.PDBRON) await PDBRON.laad(true);   // schakelaar "Andere apps gebruiken productdata" (standaard uit); uit = niets verandert
@@ -631,10 +726,11 @@ function feiten(code){
   const p = P[code] || {};
   const v = VK[code];
   const b = BOBY[code] || { open:0, totaal:0, regels:[] };
-  const hm = num(p.voorraad_hm) || 0;
+  const st = standVan(code), hm = st.hm || 0;   // nooit meer uit de import in tabel producten (05-11)
   return {
-    hm, vst:num(p.voorraad_vst) || 0,
-    vrij: leeg(p.vrij_hm) ? hm - b.open : num(p.vrij_hm),
+    hm, vst:st.vst || 0,
+    vrij: st.vrij === null || st.vrij === undefined ? hm - b.open : st.vrij,   // vrij = beschikbaar volgens Picqer
+    res:st.res, standBron:st.bron, standT:st.t, vstOnbekend:st.vst === null,
     ...(() => { const l = vkLive(code); if(l) return { rate:l.m6, rate28:l.d28, vkBron:'bestellingen' };
       // inkoop rekent met bestellingen (verkoop-besteld); de tabel verkoop is sinds 22-11 de gepickte telling (ABC, aanvullen)
       if(VKB) return { rate:num(VKB.gem[code]) || 0, rate28:null, vkBron:'besteld' };
@@ -2312,7 +2408,7 @@ function poolsBouw(c){
     } else if(!p.spp && auto && R.maxpal && p.regels.length && Math.abs(p.totaalU - Math.round(p.totaalU)) < 1e-9 && p.totaalU > 0){
       // altijd het totaal van alle regels van het product, in eigen pallets van hoogstens maxpal, los van hoe het binnenkomt (§7)
       // eerst wat op pick past, de rest gelijk verdeeld over pallets van hoogstens maxpal
-      const room = R.pickmax ? Math.max(0, R.pickmax - Math.max(0, feiten(code).vrij)) : 0;
+      const room = R.pickmax ? Math.max(0, R.pickmax - Math.max(0, feiten(code).vrij - voorgeboekt(c, code, feiten(code)))) : 0;
       const totU = Math.round(p.totaalU), rest = Math.max(0, totU - room);
       if(rest > 0){
         const np = Math.ceil(rest / R.maxpal), basis = Math.floor(rest / np), extra = rest - basis * np;
@@ -2494,7 +2590,8 @@ function adviesKern(c, pool, eerder){
   const naarDozen = (x, omhoog) => doos > 1 ? (omhoog ? Math.ceil(x / doos - 1e-9) : Math.floor(x / doos + 1e-9)) * doos : (omhoog ? Math.ceil(x - 1e-9) : Math.floor(x + 1e-9));
   const psize = pallets.length ? pallets[0] : 0;
   // voorraad hier bij aankomst: nu vrij + wat eerdere containers hier brengen − verkoop tot aankomst
-  const start = f.vrij + eerder.hier + eerder.bo;
+  const vb = voorgeboekt(c, code, f);   // al uit deze container opgeboekt: zit in Picqer-voorraad én in deze pakbon, telt maar één keer
+  const start = f.vrij - vb + eerder.hier + eerder.bo;
   const mnd = maandenTot(c);
   const verbruik = f.rate ? f.rate * mnd : 0;
   const vstOver = Math.max(0, f.vst + eerder.vst - eerder.vstUit);
@@ -2691,7 +2788,7 @@ async function route(){
   if(window.WHM && !WHM.magHier('cp:' + nu)){ if(!h.startsWith('#/c/')){ if(dirty) await flushSave(); cur = null; setSaved(''); } app.innerHTML = WHM.nietHier({ producten:'Producten', vloernamen:'Vloernamen', vooruit:'Vooruit' }[nu]); return; }
   if(!h.startsWith('#/c/')){ if(dirty) await flushSave(); cur = null; setSaved(''); }
   if(['containers', 'pakbon_alias', 'verkoop', 'backorders'].some(t => MISSING.includes(t))) return viewSetup();
-  if((m = h.match(/^#\/c\/(\d+)(?:\/(\w+))?/))){ liveBackordersOpen(); liveVerkoopOpen(); return viewContainer(+m[1], m[2] || 'pakbon'); }
+  if((m = h.match(/^#\/c\/(\d+)(?:\/(\w+))?/))){ liveBackordersOpen(); liveVerkoopOpen(); liveStandOpen(+m[1]); return viewContainer(+m[1], m[2] || 'pakbon'); }
   if(h.startsWith('#/voordaan')) return viewVoorDaan();
   if(h.startsWith('#/gegevens')) return viewGegevens();
   if(h.startsWith('#/vooruit')) return viewVooruit();
@@ -2704,7 +2801,7 @@ async function route(){
   return viewHome();
 }
 window.addEventListener('hashchange', route);
-window.CP_TEST = { zetEtaAuto:c => zetEtaAuto(c), plusDagen:(d, n) => plusDagen(d, n), labelLijst:c => labelLijst(c), maakLabels:(c, l) => maakLabels(c, l), zetBestandKlaar:fn => { bestandKlaar = fn; }, testStil:() => { window.__saves = 0; save = () => { window.__saves++; }; bewaarContainer = async () => { window.__saves++; return null; }; laadGeenPlek = async () => {}; }, zetGeenPlek:m => { GEENPLEK = m; }, sppVan, herkomst, isEU, perLevVan, invulCodes:c => invulCodes(c), lossenIngevuld:code => lossenIngevuld(code), doosVan:(c, code) => doosVan(c, code), bijLossen:(c, code) => bijLossen(c, pools(c).map[code]), advies:(c, code) => advies(c, pools(c).map[code]), eenheid:eenheidVan, geheugen:code => geh1(code), zetGeheugen:(code, rec) => { const cat = Object.assign({}, CAT); cat['zz-' + code] = Object.assign({ sub:code, name:code, ean:'', qty:'' }, rec); indexCatalog(cat); wisCache(); }, zetBlob:(pad, blob) => { BLOBS[pad] = blob; }, zetInkoop:o => { INKOOPC = { t:Date.now(), o, ob:null }; }, inkoopOpen, inkoopToepassen, inkoopTekst, poRoute, verschilBesluit, pakbonZeker, zoekBestaand, naarPrullenbak, containerVerwijderen, containerTerugzetten, samenvoegen, prullen:() => PRULLEN, dubbelVan:c => dubbelVan(c), kopieContainer, vulRegels, ocrOpschonen, excelResultaat, koppelKleur, zetProduct:p => { LIVEP[p.productcode] = p; liveToevoegen(p); }, alleLeveranciers, isVast:(c, r) => isVast(c, r), leesBestand, pakbonnenBulk, levKort, heeftProduct:c => !!P[c], leesControle:t => { const res = leesPakbonTekst(t); const c = ensureData({ id:-9, leverancier:res.lev, status:'concept', data:{} }); vulRegels(c, res.docs[0], res, 'test.txt', 'plak', t); return Object.assign(pakbonControle(c), { lev:res.lev }); }, pakbonControle, koppelMaat, voorDaan, statusBalkTest:c => statusBalk(c, voortgang(c)), alias:() => ALIAS, koppel, koppelInkoopMet, herkoppelRegels, leerZeker, leesPakbonTekst2:(t) => leesPakbonTekst(t), isGeenProduct, aantalNakijken, punten, ensureData, pdfTekst, leesPakbonTekst, losMoment, TEL, wisCache, pools, voortgang, planning, wijzer, rerender, adviesKern, leegEerder, wist:() => { PLAN = null; wisCache(); }, cont:() => CONT, home:() => !document.getElementById('wijzerbox') && !document.querySelector('.kwacht') };
+window.CP_TEST = { LV, STAND, standVan, feiten, voorgeboekt, standRegel, liveStand, laadStand, zetEtaAuto:c => zetEtaAuto(c), plusDagen:(d, n) => plusDagen(d, n), labelLijst:c => labelLijst(c), maakLabels:(c, l) => maakLabels(c, l), zetBestandKlaar:fn => { bestandKlaar = fn; }, testStil:() => { window.__saves = 0; save = () => { window.__saves++; }; bewaarContainer = async () => { window.__saves++; return null; }; laadGeenPlek = async () => {}; }, zetGeenPlek:m => { GEENPLEK = m; }, sppVan, herkomst, isEU, perLevVan, invulCodes:c => invulCodes(c), lossenIngevuld:code => lossenIngevuld(code), doosVan:(c, code) => doosVan(c, code), bijLossen:(c, code) => bijLossen(c, pools(c).map[code]), advies:(c, code) => advies(c, pools(c).map[code]), eenheid:eenheidVan, geheugen:code => geh1(code), zetGeheugen:(code, rec) => { const cat = Object.assign({}, CAT); cat['zz-' + code] = Object.assign({ sub:code, name:code, ean:'', qty:'' }, rec); indexCatalog(cat); wisCache(); }, zetBlob:(pad, blob) => { BLOBS[pad] = blob; }, zetInkoop:o => { INKOOPC = { t:Date.now(), o, ob:null }; }, inkoopOpen, inkoopToepassen, inkoopTekst, poRoute, verschilBesluit, pakbonZeker, zoekBestaand, naarPrullenbak, containerVerwijderen, containerTerugzetten, samenvoegen, prullen:() => PRULLEN, dubbelVan:c => dubbelVan(c), kopieContainer, vulRegels, ocrOpschonen, excelResultaat, koppelKleur, zetProduct:p => { LIVEP[p.productcode] = p; liveToevoegen(p); }, alleLeveranciers, isVast:(c, r) => isVast(c, r), leesBestand, pakbonnenBulk, levKort, heeftProduct:c => !!P[c], leesControle:t => { const res = leesPakbonTekst(t); const c = ensureData({ id:-9, leverancier:res.lev, status:'concept', data:{} }); vulRegels(c, res.docs[0], res, 'test.txt', 'plak', t); return Object.assign(pakbonControle(c), { lev:res.lev }); }, pakbonControle, koppelMaat, voorDaan, statusBalkTest:c => statusBalk(c, voortgang(c)), alias:() => ALIAS, koppel, koppelInkoopMet, herkoppelRegels, leerZeker, leesPakbonTekst2:(t) => leesPakbonTekst(t), isGeenProduct, aantalNakijken, punten, ensureData, pdfTekst, leesPakbonTekst, losMoment, TEL, wisCache, pools, voortgang, planning, wijzer, rerender, adviesKern, leegEerder, wist:() => { PLAN = null; wisCache(); }, cont:() => CONT, home:() => !document.getElementById('wijzerbox') && !document.querySelector('.kwacht') };
 window.addEventListener('afterprint', () => document.body.classList.remove('printing'));
 function rerender(){
   const y = window.scrollY;
@@ -2762,6 +2859,7 @@ function dataStrip(){
   const it = (lbl, d, extra) => `<span class="it">${lbl}: <b>${d ? fdt(d) : 'nog niet'}</b>${extra || ''} ${oud(d) ? '<span class="badge b-warn">ouder dan 36 uur</span>' : ''}</span>`;
   return `<div class="card datastrip">
     ${it('Voorraad per locatie ververst', GEENPLEK_DATUM, ' · ' + nf(Object.keys(P).length) + ' producten')}
+    ${it('Stand (beschikbaar, gereserveerd) ververst', STAND.snapT)}
     ${it('Verkoop ververst', vk)}
     ${it('Backorders' + (BL.rows && !BL.fout ? ' live' : ''), bo, ' · ' + nf(BL.rows && !BL.fout ? BL.rows.length : BO.length) + ' regels')}
     <a href="#/gegevens" class="btn sm" style="margin-left:auto">Gegevens bijwerken</a>
@@ -4356,7 +4454,7 @@ async function ontvangstVoorboek(i){
   const x = UI.ontv[i], c = CONT.find(k => k.id === +($('ov_c_' + i).value || x.cid)), d = ($('ov_d_' + i) || {}).value || '';
   if(!c){ toast('Kies de container.'); return; }
   c.data.voorboekingen = (c.data.voorboekingen || []).filter(v => !(v.rc && v.rc === x.o.rc));
-  c.data.voorboekingen.push({ rc:x.o.rc || null, datum:d || null, regels:x.o.regels.map(r => ({ code:r.code, aantal:r.aantal })) });
+  c.data.voorboekingen.push({ rc:x.o.rc || null, datum:d || null, t:new Date().toISOString(), regels:x.o.regels.map(r => ({ code:r.code, aantal:r.aantal })) });
   try{ await bewaarContainer(c); }catch(e){ toast('Opslaan mislukt: ' + e.message, 6000); return; }
   UI.ontv.splice(i, 1);
   toast(levKort(c.leverancier) + ' ' + (c.containernummer || c.pakbon_ref || '') + ': opgeboekt door Jim onthouden (' + x.o.regels.map(r => nf(r.aantal) + '× ' + r.code).join(', ') + '). Container blijft open.', 7000);
@@ -5150,6 +5248,7 @@ function tabVerdeling(c, g){
       <button class="btn ok" data-act="akkalles">Alles akkoord</button>
       <span class="small muted">Advies = eerst backorders (hele pallets), dan hier aanvullen tot de gekozen maanden verkoop, rest naar VST. Losse stuks blijven hier.</span>
     </div></div>
+  ${standRegel(pl.order)}
   ${vkLiveRegel()}
   ${lossenBlok(c)}
   <div class="vgrid">${pl.order.map(code => verdeelKaart(c, pl.map[code])).join('')}</div>`;
@@ -5165,7 +5264,8 @@ function verdeelKaart(c, pool){
   // dekking na levering
   let hierU = 0, boU = 0;
   (v.porties || []).forEach(x => { if(DEST[x.dest] && DEST[x.dest].hier) hierU += portieU(x); if(x.dest === 'BO') boU += portieU(x); });
-  const na = adv.proj + hierU + boU;
+  const vbU = voorgeboekt(c, code, f);
+  const na = f.vrij - vbU + hierU + boU;   // hier na levering = beschikbaar volgens Picqer + wat deze container hier neerzet (al opgeboekte stuks niet dubbel)
   const boOpen = f.boRegels.map(b => Math.max(0, (num(b.aantal) || 0) - (num(b.beschikbaar) || 0))).filter(x => x > 0);
   const boTop = boOpen.length ? plural(boOpen.length, 'order', 'orders') + (boOpen.length > 1 ? ', grootste ' + boOpen.slice(0, 3).map(x => nf(x)).join(', ') : '') : '';
   const maatSel = x => `<span class="small">à</span><input class="num" data-p="per" value="${esc(x.per)}" inputmode="numeric" style="width:74px"><span class="small">${esc(eh === 'st.' ? 'st.' : eh)}</span>`;
@@ -5189,11 +5289,12 @@ function verdeelKaart(c, pool){
     <div class="small mt8"><b>Binnen:</b> ${binnenTekst(c, pool)} = <b>${nf(pool.totaalU)} ${verkoopEenheid(code).mv}</b> <span class="muted">(${esc(verkoopEenheid(code).tekst)})</span></div>
     ${pool.gebouwd ? `<div class="small"><b>Wegzetten:</b> ${wegzetTekst(c, pool)}</div>` : ''}
     <div class="facts">
-      <span>Voorraad hier <b>${nf(f.hm)}</b>${f.vrij !== f.hm ? ` <span class="muted">(vrij ${nf(f.vrij)})</span>` : ''}</span>
-      <span>VST <b>${nf(f.vst)}</b></span>
+      <span>Voorraad hier <b>${nf(f.hm)}</b> · beschikbaar <b>${nf(f.vrij)}</b>${f.res !== null && f.res !== undefined ? ` <span class="muted">(gereserveerd ${nf(f.res)})</span>` : ''}</span>
+      <span>VST <b>${f.vstOnbekend ? '?' : nf(f.vst)}</b></span>
       <span>${vkTekst(f)}</span>
       <span>Backorders <b>${nf(f.bo)}</b>${boTop ? ' <span class="muted">(' + boTop + ')</span>' : ''}</span>
-      ${f.rate ? `<span>Hier na levering <b>${nf(na)}</b> ≈ <b>${nf(na / f.rate, 1)} mnd</b></span>` : ''}
+      ${f.rate ? `<span>Hier na levering <b>${nf(na)}</b> ≈ <b>${nf(na / f.rate, 1)} mnd</b>${vbU ? ` <span class="muted">(${nf(vbU)} al opgeboekt, niet dubbel)</span>` : ''}</span>` : ''}
+      <span class="tiny muted">${f.standBron === 'live' ? 'Picqer live ' + esc(tijdTxt(f.standT)) : f.standBron === 'geen' ? 'geen stand' : 'verversing ' + esc(f.standT ? fdt(new Date(f.standT).toISOString()) : 'onbekend')}</span>
     </div>
     <div class="adv"><b>Advies:</b> <span>${portiesTekst(c, code, adv.porties)}</span><span class="tiny muted">(${esc(adv.uitleg)})</span>
       ${portiesGelijk(adv.porties, v.porties) ? '<span class="badge b-ok">= huidige verdeling</span>' : `${v.bevestigd && /productdata:/.test(adv.uitleg || '') ? '<span class="badge b-warn">advies is veranderd door productdata</span> ' : ''}<button class="btn sm" data-act="advneem" data-code="${esc(code)}">Advies overnemen</button>`}</div>
