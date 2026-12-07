@@ -3687,11 +3687,12 @@ async function herkoppelOpen(){
     const prof = PAKBON_LEV.concat([WALLACE]).find(pf => pf.zoek.test(c.leverancier || ''));
     let wijz = false;
     if(prof){ const ln = levNaam(prof); if(ln !== c.leverancier){ c.leverancier = ln; wijz = true; } }
+    const voor = JSON.stringify(c.data.regels);   // 07-12: alleen opslaan als de regels echt veranderen (een regel die telkens opnieuw hetzelfde voorstel krijgt, gaf bij elke keer kijken een opslag)
     const nieuw = herkoppelRegels(c);
     if(c.data.regels.some(r => !(r.productcode && r.bevestigd) && !r.geenVoorraad && !r.koppel_leeg) && lvCode()){   // open inkoop (live) voor wat nog over is
       try{ koppelInkoopMet(c, await lvInkoop()).forEach(r => nieuw.push(r)); }catch(e){}
     }
-    if(nieuw.length){ n += nieuw.length; wijz = true; }
+    if(nieuw.length && JSON.stringify(c.data.regels) !== voor){ n += nieuw.length; wijz = true; }
     if(wijz){ try{ await bewaarContainer(c); }catch(e){ continue; } }
     for(const r of nieuw) if(r) await leerZeker(r, c.leverancier);
   }
