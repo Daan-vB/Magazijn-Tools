@@ -105,7 +105,7 @@ async function metBeheer(tok: string): Promise<boolean> {
       });
       if (r.status === 200) {
         const f = await r.json().catch(() => ({}));
-        if (f?.slug === "picqer") goed = true; else afgekeurd = true;
+        if (f?.slug !== "picqer") afgekeurd = true; else goed = true;
       } else {
         await r.body?.cancel();
         if ([401, 403, 404].includes(r.status)) afgekeurd = true; else if (poging < 2) await wacht(1500);
