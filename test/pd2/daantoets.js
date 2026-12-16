@@ -731,6 +731,14 @@ function check(d, regel, waar, x){
       && /vws:/.test(fx) && /\[2, 3\]|\[401, 403, 404\]/.test(fx) && /BEHEER_LAATST/.test(fx) && /wh-stand/.test(fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'ververs', 'ververs.py'), 'utf8')) && /30 12 \* \* \*/.test(fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'ververs.yml'), 'utf8'))
       && fs.existsSync(path.join(__dirname, 'containerstand.js')), '');
   }
+  /* ---------- D87: VASTE REGEL pakbon met modelcodes en dozen (Powell, 16-12) ---------- */
+  if(doe('D87')){
+    const h = fs.readFileSync(path.join(__dirname, '..', '..', 'containerplanning.html'), 'utf8');
+    check('D87', '§7 VASTE REGEL pakbonlezer Powell (16-12): van factuur + packing list telt alleen de packing list (nooit prijzen of bank), model over twee regels samengevoegd, containernummer uit "Container No."; "Purchase order PO…" is een inkoopbestelling (alleen codes en controle); één pakbonstuk = de dozen van Picqer ("Doos 1 van 3"): voorstel uit de inkooporder of Picqer, nooit zeker en nooit raden bij twee mogelijkheden; dozen 2…n tellen niet dubbel in het pakbontotaal; afwijking pakbon ↔ inkoop = gele regel; een doosregel wordt nooit als 1-op-1 koppeling onthouden of stil opnieuw gekoppeld',
+      /id:'powell'/.test(h) && /function leesPowell/.test(h) && /PACKING LIST/.test((h.match(/function leesPowell[\s\S]*?\n\}/) || [''])[0]) && /\(Inkoopbestelling\|Purchase order\)\\s\+PO/.test(h)
+      && /const telR = R => R\.filter\(r => !r\.doos_extra\)/.test(h) && (h.match(/telR\(R\)/g) || []).length >= 6 && /match:'voorstel', bevestigd:false, factor:1, factor_bron:'vast', doos:true/.test(h) && /if\(gelijk\.length > 1\) return null/.test(h)
+      && /if\(r\.doos\) return;/.test(h) && /r\.doos \|\| ALIAS\.some/.test(h) && /function doosControle/.test(h) && fs.existsSync(path.join(__dirname, 'powell.js')), '');
+  }
   /* ---------- schrijven: alles onderschept, productcode heilig ---------- */
   if(doe('D1')) check('D1', '§1 Picqer alleen lezen: 0 geblokkeerde schrijfpogingen, geen aanroep van het tussenstation', T.blocked.length === 0, JSON.stringify(T.blocked.slice(0, 3)));
   console.log('\nINFO ' + info.join('\nINFO '));

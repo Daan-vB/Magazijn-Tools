@@ -1402,20 +1402,154 @@ function leesGardenya(text, L){
 function leesPicqerPO(text, L){
   const res = kopBasis(text);
   res.ref = (String(text).match(/\bPO\d{4}-\d+\b/) || [])[0] || null;
-  const kop = L.find(l => /Inkoopbestelling/i.test(l.s) && !/^Inkoopbestelling/i.test(l.s.trim()));
+  const kop = L.find(l => /(Inkoopbestelling|Purchase order)/i.test(l.s) && !/^(Inkoopbestelling|Purchase order)/i.test(l.s.trim()));
   res.levTekst = kop ? kolommen(kop.s)[0] : null;
-  const d = String(text).match(/\bDatum\s+(\d{1,2}-\d{1,2}-\d{4})/);
+  const d = String(text).match(/\b(?:Datum|Date)\s+(\d{1,2}-\d{1,2}-\d{4})/);
   res.poDatum = d ? datumTok(d[1]) : null;
   let bezig = false;
   L.forEach(l => {
     const k = kolommen(l.s);
-    if(/^Leverancier$/i.test(k[0]) && k.includes('Aantal')){ bezig = true; return; }
+    if((/^Leverancier$/i.test(k[0]) && k.includes('Aantal')) || (/^Supplier$/i.test(k[0]) && k.includes('Amount'))){ bezig = true; return; }
     if(!bezig) return;
-    if(/^Totaal$/i.test(k[0])){ bezig = false; res.totaal_stuks = num(k[1]); return; }
+    if(/^Tota(a)?l$/i.test(k[0])){ bezig = false; res.totaal_stuks = num(k[1]); return; }
+    // Engelse indeling: de code of de naam loopt door op de volgende regel ("PHWGB0000-3Alloy-" + "1of3", "… Met" + "lock functie")
+    const vorige = res.regels[res.regels.length - 1];
+    if(vorige && k.length <= 2 && /^\d+of\d+$/i.test(k[0]) && /-$/.test(vorige.pakbon_code)){
+      vorige.pakbon_code += k[0]; vorige.productcode = PLOW[vorige.pakbon_code.toLowerCase()] || '';
+      if(k[1]) vorige.omschrijving = (vorige.omschrijving + ' ' + k[1]).trim();
+      return;
+    }
     if(k.length >= 3 && /^\d+$/.test(k[2])) res.regels.push(Object.assign(pbRegel(k[0], k[1], +k[2], 1), { productcode:PLOW[k[0].toLowerCase()] || '' }));
   });
   res.isPO = true;
   return res;
+}
+/* Suzhou Powell (kliko- en airco-ombouwen): factuur + packing list in één PDF; alleen de packing list telt (geen prijzen).
+   Het model staat soms over twee regels ("PHWGB0001-" boven, "1KD" onder). Eén stuk = één of meer dozen (cartons ÷ stuks). */
+function leesPowell(text, L){
+  const res = kopBasis(text);
+  res.ref = zoek1(text, /INVOICE NO\.?\s+([A-Z0-9-]+)/i);
+  res.bl = zoek1(text, /B\/L\s*No\.?:?\s*(\d+)/i);
+  const cn = zoek1(text, /Container No\.?:?\s*([A-Z]{3}U\d{7})/i);
+  if(cn) res.containers = [cn];
+  const st = L.findIndex(l => /^PACKING LIST$/i.test(String(l.s).trim()));
+  const lijst = L.slice(st >= 0 ? st : 0);
+  const schoon = x => String(x || '').replace(/\s*-\s*/g, '-').replace(/\s+/g, '');
+  const MODEL = /^[A-Z]{2,}\d{2,}[A-Z0-9]*(?:-[A-Z0-9]+)?$/i, KOP = /^[A-Z]{2,}\d{3,}[A-Z0-9]*-$/i;
+  const rijen = [];
+  lijst.forEach((l, i) => {
+    const k = kolommen(l.s), j = k.findIndex(x => /^\d{10}$/.test(x));
+    if(j < 0) return;
+    const n = k.slice(j + 1).filter(x => /^[\d.]+$/.test(x));
+    if(n.length >= 5) rijen.push({ i, k, j, t:n.slice(-5).map(parseFloat) });
+  });
+  const eind = lijst.findIndex(l => /^TOTAL\b/i.test(String(l.s).trim()));
+  rijen.forEach((r, x) => {
+    let model = r.k.slice(1, r.j).map(schoon).find(m => MODEL.test(m) && m !== res.ref);
+    if(!model){
+      for(let b = r.i - 1; b >= Math.max(0, r.i - 2) && !model; b--){
+        const k0 = schoon(kolommen(lijst[b].s)[0]);
+        if(KOP.test(k0)){ const n0 = schoon(kolommen((lijst[r.i + 1] || {}).s)[0]); if(/^[A-Z0-9]+$/i.test(n0)) model = k0 + n0; }
+      }
+    }
+    if(!model) return;
+    const lo = x ? Math.floor((rijen[x - 1].i + r.i) / 2) + 1 : Math.max(0, r.i - 8);
+    const hi = x < rijen.length - 1 ? Math.floor((r.i + rijen[x + 1].i) / 2) : (eind >= 0 ? eind - 1 : r.i + 12);
+    const blok = lijst.slice(lo, hi + 1).filter(l => l !== lijst[r.i] && !/Marks&Nos|Quantity|Container No|B\/L|ETD|Seal No|INVOICE|Loading port|Shipment|Payment|Discharge/i.test(l.s)).map(l => kolommen(l.s).join(' ')).join(' ');
+    const maat = (blok.match(/Product size:?\s*(\d+)\s*[*x×]\s*(\d+)\s*[*x×]\s*(\d+)/i) || []).slice(1, 4);
+    const naam = r.j >= 2 && !MODEL.test(schoon(r.k[1])) ? r.k[1] : '';
+    const [qty, nw, gw, , ctns] = r.t;
+    res.regels.push(pbRegel(model, [naam, model, maat.length === 3 ? maat.join('×') + ' cm' : ''].filter(Boolean).join(' · '), qty, 1,
+      { model, dozen:ctns, kenmerk:blok.slice(0, 400), bruto_per:qty ? afr(gw / qty, 1) : null }));
+  });
+  const tot = lijst.find(l => /^TOTAL\b/i.test(String(l.s).trim()));
+  if(tot){ const n = kolommen(tot.s).filter(x => /^[\d.]+$/.test(x)); if(n.length >= 5){ res.totaal_stuks = +n[0]; } }
+  return res;
+}
+/* Doosreeksen: één stuk op de pakbon = een Picqer-product met losse dozen ("Doos 1 van 3", -1of3). Het voorstel komt uit de inkooporder (als die erbij zit),
+   anders uit Picqer; nooit zeker (oranje, één tik), nooit raden bij twee mogelijkheden. */
+// pakbonregels als eenheden per stam (dozen 2…n tellen niet, de rest per stam van de doos)
+const telMetStam = c => ({ data:{ regels:(c.data.regels || []).filter(r => !r.doos_extra).map(r => r.doos ? Object.assign({}, r, { productcode:doosStam(r.productcode) }) : r) } });
+const doosStam = code => String(code || '').replace(/-\d+of\d+$/i, '');
+const RX_DOOS = /^(.*)-(\d+)of(\d+)$/i;
+const telR = R => R.filter(r => !r.doos_extra);   // dozen 2…n van hetzelfde pakbonstuk tellen niet mee voor het pakbontotaal
+function doosGroepen(items){
+  const g = new Map();
+  items.forEach(it => {
+    const code = it && it.code; if(!code) return;
+    const m = String(code).match(RX_DOOS), st = m ? m[1] : String(code);
+    const e = g.get(st) || g.set(st, { stam:st, dozen:[], enkel:null, naam:'' }).get(st);
+    if(m) e.dozen[+m[2] - 1] = { code, van:+m[3] }; else e.enkel = code;
+    const nm = String(it.naam || (P[code] || {}).naam || '').replace(/^Doos \d+ van \d+\s*-?\s*/i, '');
+    if(nm && !e.naam) e.naam = nm;
+  });
+  return [...g.values()].map(e => {
+    const s = e.stam.match(/^([A-Z]+)(\d{4})-(\d)([A-Za-z]+)$/i); if(!s) return null;
+    const dz = e.dozen.filter(Boolean), compleet = dz.length && dz.length === dz[0].van;
+    const codes = compleet ? dz.map(d => d.code) : e.enkel ? [e.enkel] : dz.map(d => d.code);
+    return { stam:e.stam, codes, pre:s[1].toUpperCase(), nummer:s[2], n:+s[3], hout:/houtlook/i.test(e.naam), lock:/lock/i.test(e.naam), schuin:/schuin/i.test(e.naam) };
+  }).filter(Boolean);
+}
+function doosKies(r, groepen){
+  const m = String(r.model || '').match(/^([A-Z]+)(\d{4})-(\d)([A-Za-z]+)$/i); if(!m) return null;
+  const kn = String(r.kenmerk || ''), hout = /wood|hout/i.test(m[4]) || /wood\s*grain/i.test(kn), lock = /lock/i.test(kn), schuin = /sloped|magnetic|schuin/i.test(kn);
+  const kand = groepen.filter(g => g.codes.length && g.pre === m[1].toUpperCase() && g.n === +m[3] && g.hout === hout);
+  const gelijk = kand.filter(g => g.nummer === m[2]);
+  if(gelijk.length === 1) return { g:gelijk[0], reden:'modelnummer gelijk' };
+  if(gelijk.length > 1) return null;
+  const pas = (lock || schuin) ? kand.filter(g => (!lock || g.lock) && (!schuin || g.schuin)) : [];
+  if(pas.length === 1) return { g:pas[0], reden:'model ' + m[1].toUpperCase() + m[2] + ' staat in Picqer als ' + pas[0].stam + ' (zelfde aantal containers, uitvoering en kleur)' };
+  return null;
+}
+function doosBronnen(c){
+  const po = c.data && c.data.po, b = [];
+  if(po && (po.regels || []).length) b.push({ naam:'inkooporder ' + po.nr, g:doosGroepen(po.regels.map(x => ({ code:x.code, naam:x.naam }))) });
+  b.push({ naam:'Picqer', g:doosGroepen(Object.keys(P).filter(k => /^[A-Z]+\d{4}-\d[A-Za-z]+/i.test(k)).map(code => ({ code }))) });
+  return b;
+}
+// vervangt pakbonregels met een model door hun dozen (één regel per doos, elk met het aantal stuks); voor Picqer is het één product per doos
+function doosUitbreid(c, regels){
+  if(!regels.some(r => r.model && !r.doos)) return regels;
+  const bron = doosBronnen(c), uit = [];
+  regels.forEach(r => {
+    if(!r.model || r.doos || r.bevestigd){ uit.push(r); return; }
+    let k = null, via = '';
+    for(const b of bron){ k = doosKies(r, b.g); if(k){ via = b.naam; break; } }
+    if(!k){ uit.push(r); return; }
+    const n = k.g.codes.length, dz = num(r.dozen) && num(r.totaal) ? num(r.dozen) / num(r.totaal) : null;
+    k.g.codes.forEach((code, i) => uit.push(Object.assign({}, r, { id:'r' + uid(), productcode:PLOW[String(code).toLowerCase()] || code, match:'voorstel', bevestigd:false, factor:1, factor_bron:'vast', doos:true, doos_extra:i > 0,
+      omschrijving:r.omschrijving + (n > 1 ? ' · doos ' + (i + 1) + ' van ' + n : ''),
+      reden:(n > 1 ? 'doos ' + (i + 1) + ' van ' + n + ' van ' + k.g.stam : k.g.stam) + ' — ' + k.reden + ' (' + via + ')' + (dz && Math.round(dz) !== n ? ' — pakbon heeft ' + nf(Math.round(dz)) + ' dozen per stuk, Picqer ' + n : '') })));
+  });
+  return uit;
+}
+// inkooporder kwam er later bij: nog niet bevestigde dozen opnieuw voorstellen mét de inkooporder, en de afwijkingen geel zetten
+function doosPasToe(c){
+  const R = c.data.regels || [];
+  if(!R.some(r => r.model)) return 0;
+  const terug = [];
+  R.forEach(r => {
+    if(r.doos && !r.bevestigd){ if(r.doos_extra) return; const x = Object.assign({}, r); ['doos', 'doos_extra', 'reden', 'verschil', 'pakbon'].forEach(k => delete x[k]); Object.assign(x, { productcode:'', match:'onbekend', factor:1, bevestigd:false, omschrijving:String(r.omschrijving || '').replace(/ · doos \d+ van \d+$/, '') }); terug.push(x); }
+    else terug.push(r);
+  });
+  c.data.regels = doosUitbreid(c, terug);
+  c.data.regels.forEach((r, i) => { r.sl = i + 1; });
+  const s = c.data.pakbon_gelezen; if(s && s.regels) s.regels = c.data.regels.map(r => JSON.parse(JSON.stringify(r)));
+  return doosControle(c);
+}
+// pakbon ↔ inkooporder per Picqer-code (alleen als de inkooporder erbij zit): afwijkingen worden gele regels, nooit stil overgenomen
+function doosControle(c){
+  const po = c.data && c.data.po, R = c.data.regels || [];
+  if(!(po && (po.regels || []).length && R.some(r => r.model))) return 0;
+  let n = 0;
+  R.forEach(r => {
+    if(!r.productcode || r.geenVoorraad || r.verschil || r.bevestigd && r.vast) return;
+    const e = po.regels.find(x => norm(x.code) === norm(r.productcode)), dit = (num(r.totaal) || 0) * (num(r.factor) || 1);
+    const info = { totaal:dit, per:num(r.per) || 1, aantal:num(r.aantal) || 0, soort:r.soort || 'los' };
+    if(!e){ r.verschil = { soort:'alleen-pakbon', pakbon:dit, inkoop:0 }; r.pakbon = info; r.bevestigd = false; n++; }
+    else if(Math.abs((num(e.aantal) || 0) - dit) > 1e-9){ r.verschil = { soort:'aantal', pakbon:dit, inkoop:num(e.aantal) || 0 }; r.pakbon = info; r.bevestigd = false; n++; }
+  });
+  return n;
 }
 // datum op de pakbon (verscheping / invoice / documentdatum) → basis voor de ETA
 const MND = { jan:1, feb:2, mar:3, maa:3, mrt:3, apr:4, may:5, mei:5, mag:5, jun:6, giu:6, jul:7, lug:7, aug:8, ago:8, sep:9, set:9, oct:10, okt:10, ott:10, nov:11, dec:12, dic:12 };
@@ -1467,7 +1601,8 @@ const PAKBON_LEV = [
   { id:'gardenya',  naam:'Gardenya Plastik Sanayi Ticaret Ltd. Sti.',        zoek:/gardenya/i,             herken:/gardenya/i,                             lees:leesGardenya },
   { id:'honorchain', naam:'Xiamen Honorchain Industry',               zoek:/honorchain|twinco/i,    herken:/Xiamen Honorchain|Hongkong Twinco|Hong\s*Kong Twinco/i, lees:leesHonorchain },
   { id:'chuanyu',   naam:'Dongguan Chuanyu Green Technology Co., Limited', zoek:/chuanyu/i,        herken:/Dongguan Chuanyu|chuanyusp|cyuchina/i,  lees:leesChuanyu },
-  { id:'todo',      naam:'Qingdao Todo Rubber Co., Ltd.',                    zoek:/todo\s*rubber|qingdao\s*todo/i, herken:/Todo Rubber/i,                 lees:leesTodo }
+  { id:'todo',      naam:'Qingdao Todo Rubber Co., Ltd.',                    zoek:/todo\s*rubber|qingdao\s*todo/i, herken:/Todo Rubber/i,                 lees:leesTodo },
+  { id:'powell',    naam:'Suzhou Powell Machinery Technology.,Ltd',          zoek:/powell/i,               herken:/Suzhou Powell|szpowell\.com/i,         lees:leesPowell }
 ];
 const WALLACE = { id:'wallace', naam:'Wallace Langford & Associates', zoek:/wallace/i };
 
@@ -1489,7 +1624,7 @@ const tekstRegels = text => String(text || '').split(/\r?\n/).map((t, i) => ({ p
 // herkent de leverancier, leest de regels en verdeelt ze per containernummer (docs)
 function leesPakbonTekst(text, L){
   L = L || tekstRegels(text);
-  if(/Inkoopbestelling\s+PO\d{4}-\d+/i.test(text)){
+  if(/(Inkoopbestelling|Purchase order)\s+PO\d{4}-\d+/i.test(text)){
     const r = leesPicqerPO(text, L);
     const prof = PAKBON_LEV.concat([WALLACE]).find(pf => pf.zoek.test(r.levTekst || ''));
     r.lev = prof ? levNaam(prof) : (r.levTekst || null); r.profiel = 'po';
@@ -1895,6 +2030,7 @@ async function poRoute(c, tekstBron){
 }
 // alias leren voor een zekere koppeling die niet letterlijk gelijk is aan de pakboncode (28300501 → 700625, 70198-Brushed → 70198Brushed)
 async function leerZeker(r, lev){
+  if(r.doos) return false;
   const key = norm(r.pakbon_code);
   if(!lev || !r.productcode || key.length < 3 || r.productcode === r.pakbon_code || !r.bevestigd) return false;
   if(ALIAS.some(a => a.leverancier === lev && a.pakbon_code === key && a.productcode === r.productcode)) return false;
@@ -2038,10 +2174,11 @@ function ontdubbel(regels, lev){
   return n;
 }
 function koppelAlles(c){
-  c.data.regels.forEach(r => { if((r.match === 'handmatig' || r.match === 'inkooporder') && r.productcode) return; delete r.fuzzy; Object.assign(r, koppel(r, c.leverancier)); });
+  c.data.regels.forEach(r => { if((r.match === 'handmatig' || r.match === 'inkooporder' || r.doos) && r.productcode) return; delete r.fuzzy; Object.assign(r, koppel(r, c.leverancier)); });
   ontdubbel(c.data.regels, c.leverancier);
 }
 async function leer(r, lev){
+  if(r.doos) return;   // één pakbonmodel = meerdere dozen: nooit als 1-op-1 koppeling onthouden
   const key = norm(r.pakbon_code);
   lev = lev || (cur && cur.leverancier);
   if(!lev || !r.productcode || key.length < 3) return;
@@ -2714,7 +2851,7 @@ function punten(c, pl){
   aantalNakijken(R).forEach((reden, r) => add('aantal-' + (r.id || R.indexOf(r)), 'info', (r.productcode || r.pakbon_code || 'regel') + ': aantal nakijken — ' + reden + '. Controleer de pakbonregel (' + nf(num(r.aantal) || 0) + ' × ' + nf(num(r.per) || 0) + ' = ' + nf(num(r.totaal) || 0) + ').', r.productcode || null, 'pakbon', 'aantal'));
   const pb = c.data.pakbon || {};
   if(R.length && (pb.totaal_stuks != null || pb.totaal_eenheden != null)){
-    const s = R.reduce((a, r) => a + (num(r.totaal) || 0), 0), e = R.reduce((a, r) => a + (num(r.aantal) || 0), 0);
+    const s = telR(R).reduce((a, r) => a + (num(r.totaal) || 0), 0), e = telR(R).reduce((a, r) => a + (num(r.aantal) || 0), 0);
     const mis = [];
     if(pb.totaal_stuks != null && Math.abs(s - pb.totaal_stuks) > 0.01) mis.push(nf(s) + ' stuks ingelezen, pakbon zegt ' + nf(pb.totaal_stuks));
     if(pb.totaal_eenheden != null && Math.abs(e - pb.totaal_eenheden) > 0.01) mis.push(nf(e) + ' pallets/dozen ingelezen, pakbon zegt ' + nf(pb.totaal_eenheden));
@@ -2801,7 +2938,7 @@ async function route(){
   return viewHome();
 }
 window.addEventListener('hashchange', route);
-window.CP_TEST = { LV, STAND, standVan, feiten, voorgeboekt, standRegel, liveStand, laadStand, zetEtaAuto:c => zetEtaAuto(c), plusDagen:(d, n) => plusDagen(d, n), labelLijst:c => labelLijst(c), maakLabels:(c, l) => maakLabels(c, l), zetBestandKlaar:fn => { bestandKlaar = fn; }, testStil:() => { window.__saves = 0; save = () => { window.__saves++; }; bewaarContainer = async () => { window.__saves++; return null; }; laadGeenPlek = async () => {}; }, zetGeenPlek:m => { GEENPLEK = m; }, sppVan, herkomst, isEU, perLevVan, invulCodes:c => invulCodes(c), lossenIngevuld:code => lossenIngevuld(code), doosVan:(c, code) => doosVan(c, code), bijLossen:(c, code) => bijLossen(c, pools(c).map[code]), advies:(c, code) => advies(c, pools(c).map[code]), eenheid:eenheidVan, geheugen:code => geh1(code), zetGeheugen:(code, rec) => { const cat = Object.assign({}, CAT); cat['zz-' + code] = Object.assign({ sub:code, name:code, ean:'', qty:'' }, rec); indexCatalog(cat); wisCache(); }, zetBlob:(pad, blob) => { BLOBS[pad] = blob; }, zetInkoop:o => { INKOOPC = { t:Date.now(), o, ob:null }; }, inkoopOpen, inkoopToepassen, inkoopTekst, poRoute, verschilBesluit, pakbonZeker, zoekBestaand, naarPrullenbak, containerVerwijderen, containerTerugzetten, samenvoegen, prullen:() => PRULLEN, dubbelVan:c => dubbelVan(c), kopieContainer, vulRegels, ocrOpschonen, excelResultaat, koppelKleur, zetProduct:p => { LIVEP[p.productcode] = p; liveToevoegen(p); }, alleLeveranciers, isVast:(c, r) => isVast(c, r), leesBestand, pakbonnenBulk, levKort, heeftProduct:c => !!P[c], leesControle:t => { const res = leesPakbonTekst(t); const c = ensureData({ id:-9, leverancier:res.lev, status:'concept', data:{} }); vulRegels(c, res.docs[0], res, 'test.txt', 'plak', t); return Object.assign(pakbonControle(c), { lev:res.lev }); }, pakbonControle, koppelMaat, voorDaan, statusBalkTest:c => statusBalk(c, voortgang(c)), alias:() => ALIAS, koppel, koppelInkoopMet, herkoppelRegels, leerZeker, leesPakbonTekst2:(t) => leesPakbonTekst(t), isGeenProduct, aantalNakijken, punten, ensureData, pdfTekst, leesPakbonTekst, losMoment, TEL, wisCache, pools, voortgang, planning, wijzer, rerender, adviesKern, leegEerder, wist:() => { PLAN = null; wisCache(); }, cont:() => CONT, home:() => !document.getElementById('wijzerbox') && !document.querySelector('.kwacht') };
+window.CP_TEST = { testProduct:(code, naam, lev) => { P[code] = { productcode:code, naam, actief:true, leverancier:lev || null }; PLOW[code.toLowerCase()] = code; PVER++; }, herkoppelRegels, leesPakbonTekst, vulRegels, doosPasToe, doosUitbreid, doosControle, poMatch, pakbonControle, LV, STAND, standVan, feiten, voorgeboekt, standRegel, liveStand, laadStand, zetEtaAuto:c => zetEtaAuto(c), plusDagen:(d, n) => plusDagen(d, n), labelLijst:c => labelLijst(c), maakLabels:(c, l) => maakLabels(c, l), zetBestandKlaar:fn => { bestandKlaar = fn; }, testStil:() => { window.__saves = 0; save = () => { window.__saves++; }; bewaarContainer = async () => { window.__saves++; return null; }; laadGeenPlek = async () => {}; }, zetGeenPlek:m => { GEENPLEK = m; }, sppVan, herkomst, isEU, perLevVan, invulCodes:c => invulCodes(c), lossenIngevuld:code => lossenIngevuld(code), doosVan:(c, code) => doosVan(c, code), bijLossen:(c, code) => bijLossen(c, pools(c).map[code]), advies:(c, code) => advies(c, pools(c).map[code]), eenheid:eenheidVan, geheugen:code => geh1(code), zetGeheugen:(code, rec) => { const cat = Object.assign({}, CAT); cat['zz-' + code] = Object.assign({ sub:code, name:code, ean:'', qty:'' }, rec); indexCatalog(cat); wisCache(); }, zetBlob:(pad, blob) => { BLOBS[pad] = blob; }, zetInkoop:o => { INKOOPC = { t:Date.now(), o, ob:null }; }, inkoopOpen, inkoopToepassen, inkoopTekst, poRoute, verschilBesluit, pakbonZeker, zoekBestaand, naarPrullenbak, containerVerwijderen, containerTerugzetten, samenvoegen, prullen:() => PRULLEN, dubbelVan:c => dubbelVan(c), kopieContainer, vulRegels, ocrOpschonen, excelResultaat, koppelKleur, zetProduct:p => { LIVEP[p.productcode] = p; liveToevoegen(p); }, alleLeveranciers, isVast:(c, r) => isVast(c, r), leesBestand, pakbonnenBulk, levKort, heeftProduct:c => !!P[c], leesControle:t => { const res = leesPakbonTekst(t); const c = ensureData({ id:-9, leverancier:res.lev, status:'concept', data:{} }); vulRegels(c, res.docs[0], res, 'test.txt', 'plak', t); return Object.assign(pakbonControle(c), { lev:res.lev }); }, pakbonControle, koppelMaat, voorDaan, statusBalkTest:c => statusBalk(c, voortgang(c)), alias:() => ALIAS, koppel, koppelInkoopMet, herkoppelRegels, leerZeker, leesPakbonTekst2:(t) => leesPakbonTekst(t), isGeenProduct, aantalNakijken, punten, ensureData, pdfTekst, leesPakbonTekst, losMoment, TEL, wisCache, pools, voortgang, planning, wijzer, rerender, adviesKern, leegEerder, wist:() => { PLAN = null; wisCache(); }, cont:() => CONT, home:() => !document.getElementById('wijzerbox') && !document.querySelector('.kwacht') };
 window.addEventListener('afterprint', () => document.body.classList.remove('printing'));
 function rerender(){
   const y = window.scrollY;
@@ -3660,7 +3797,7 @@ async function impKoppelingen(file){
 function herkoppelRegels(c){
   const nieuw = [];
   c.data.regels.forEach(r => {                                    // voorstellen die nog niet bevestigd zijn opnieuw bekijken (eerdere fout: SF276H op SF276hS)
-    if(!(r.productcode && r.match === 'voorstel') || ALIAS.some(a => a.pakbon_code === norm(r.pakbon_code) && a.leverancier === c.leverancier)) return;
+    if(!(r.productcode && r.match === 'voorstel') || r.doos || ALIAS.some(a => a.pakbon_code === norm(r.pakbon_code) && a.leverancier === c.leverancier)) return;
     const k = koppel(r, c.leverancier);
     if(k.productcode !== r.productcode){ Object.assign(r, k); nieuw.push(r); }
     else if(k.bevestigd && !r.bevestigd){ Object.assign(r, { match:k.match, bevestigd:true, reden:k.reden }); nieuw.push(r); }   // zelfde product, nu zeker (code of EAN gelijk)
@@ -3861,7 +3998,7 @@ function groepeer(pts){
 function pakbonControle(c){
   const R = c.data.regels || [], pb = Object.assign({}, c.data.pakbon || {});
   if(c.data.regels_bron === 'inkooporder'){ pb.totaal_stuks = null; pb.totaal_eenheden = null; }   // de inkooporder is de bron; wat de pakbon anders zegt staat als gele regel
-  const st = R.reduce((a, r) => a + (num(r.totaal) || 0), 0), ee = R.reduce((a, r) => a + (num(r.aantal) || 0), 0);
+  const st = telR(R).reduce((a, r) => a + (num(r.totaal) || 0), 0), ee = telR(R).reduce((a, r) => a + (num(r.aantal) || 0), 0);
   const woord = R.length && R.every(r => r.eenheid === 'rol') ? 'rollen' : 'stuks';
   const mis = [];
   if(pb.totaal_stuks != null && Math.abs(st - pb.totaal_stuks) > 0.01) mis.push({ pb:pb.totaal_stuks, in:st, w:woord });
@@ -4012,10 +4149,10 @@ function verschilBesluit(c, i, wie){
 }
 function tabPakbon(c, g){
   const R = c.data.regels, pb = c.data.pakbon || {};
-  const somOk = pb.totaal_stuks == null || R.reduce((a, r) => a + (num(r.totaal) || 0), 0) === pb.totaal_stuks;
+  const somOk = pb.totaal_stuks == null || telR(R).reduce((a, r) => a + (num(r.totaal) || 0), 0) === pb.totaal_stuks;
   const tabelDicht = R.length && R.every(r => r.productcode) && somOk && !R.some(r => r.verschil);
   const tabelOpen = UI.open.pbtabel !== undefined ? UI.open.pbtabel : !tabelDicht;
-  const sumT = R.reduce((a, r) => a + (num(r.totaal) || 0), 0), sumA = R.reduce((a, r) => a + (num(r.aantal) || 0), 0);
+  const sumT = telR(R).reduce((a, r) => a + (num(r.totaal) || 0), 0), sumA = telR(R).reduce((a, r) => a + (num(r.aantal) || 0), 0);
   const nVoorstel = R.filter(r => r.productcode && !r.bevestigd && !r.verschil).length;
   const methode = { pdf:'tekst uit PDF', ocr:'herkend uit scan (OCR)', excel:'uit Excel', plak:'geplakt', handmatig:'ingevoerd' };
   return `<div class="card">
@@ -4490,11 +4627,14 @@ async function ontvangstVerdeel(i){
 // welke open pakbon (zelfde leverancier, nog zonder inkoopbestelling) hoort bij deze inkoopbestelling
 function poMatch(r, alleenId, alleenC){
   const k = levKort(r.lev || ''), po = {};
-  r.regels.forEach(x => { const key = norm(x.productcode || x.pakbon_code); po[key] = (po[key] || 0) + x.totaal; });
+  // doosreeksen (-1of3, -2of3…) horen bij één pakbonstuk: tellen als één regel (de grootste), en pakbonregels met een model worden op dezelfde stam gezet
+  r.regels.forEach(x => { const code = x.productcode || x.pakbon_code, key = norm(doosStam(code)); po[key] = RX_DOOS.test(code) ? Math.max(po[key] || 0, x.totaal) : (po[key] || 0) + x.totaal; });
+  const poGroepen = doosGroepen(r.regels.map(x => ({ code:x.productcode || x.pakbon_code, naam:x.omschrijving })));
   let best = null;
   const kand = alleenC ? [alleenC] : alleenId ? CONT.filter(c => c.id === alleenId) : CONT;
   kand.filter(c => c.status !== 'afgerond' && !c.data.po && !c.pakbon_ref?.startsWith('PO') && levKort(c.leverancier) === k && (c.data.regels || []).length).forEach(c => {
-    const pb = {}; Object.entries(pakbonEenheden(c)).forEach(([key, x]) => pb[key] = x.u);
+    const pb = {}; Object.entries(pakbonEenheden(telMetStam(c))).forEach(([key, x]) => pb[key] = x.u);
+    (c.data.regels || []).forEach(x => { if(!x.model || x.doos || x.productcode) return; const q = doosKies(x, poGroepen); if(q){ const key2 = norm(q.g.stam); pb[key2] = (pb[key2] || 0) + (num(x.totaal) || 0); delete pb[norm(x.pakbon_code)]; } });
     const keys = new Set(Object.keys(po).concat(Object.keys(pb)));
     let mn = 0, mx = 0; keys.forEach(key => { const a = po[key] || 0, b = pb[key] || 0; mn += Math.min(a, b); mx += Math.max(a, b); });
     const sc = mx ? mn / mx : 0;
@@ -4674,6 +4814,14 @@ async function pakbonBestand(file){
   if(had && !confirm('Bijwerken: de pakbon wordt opnieuw gelezen. Regels die je bevestigde of die al verdeeld zijn blijven staan; de rest wordt vervangen. Doorgaan?')) return;
   try{
     const { text, methode, res } = await leesBestand(file, st);
+    if(res.isPO && had){   // inkoopbestelling bij een container met pakbon: nooit de pakbonregels vervangen, alleen koppelen (codes en controle)
+      if(c.id > 0) await kopieContainer(c, 'inkoopbestelling ' + res.ref + ' gekoppeld: ' + file.name);
+      c.data.po = { nr:res.ref, datum:res.poDatum, regels:res.regels.map(r => ({ code:r.productcode || r.pakbon_code, aantal:r.totaal, naam:r.omschrijving })) };
+      const dp = doosPasToe(c);
+      save(); rerender();
+      st('Inkoopbestelling ' + res.ref + ' gekoppeld: de pakbonregels zijn niet veranderd.' + (dp ? ' ' + dp + ' verschil' + (dp > 1 ? 'len' : '') + ' met de pakbon (geel, kies per regel).' : ''), 'ok');
+      return;
+    }
     const doc = res.docs.find(d => d.container && d.container === c.containernummer) || res.docs[0];
     const andere = res.docs.map(d => d.container).filter(x => x && x !== doc.container);
     if(doc.container && c.containernummer && doc.container !== c.containernummer){
@@ -4776,7 +4924,8 @@ const isVast = (c, r) => !!(r.productcode && (verdeeld(c, r.productcode) || r.va
 // zet de regels van één container (doc) uit een ingelezen pakbon in container c (zonder scherm); vaste regels (bevestigd of verdeeld) blijven staan
 function vulRegels(c, doc, kop, bestand, methode, text){
   const vast = (c.data.regels || []).filter(r => isVast(c, r));
-  const gelezen = doc.regels.filter(r => !isGeenProduct(r)).map((r, i) => { const x = Object.assign({ id:'r' + uid(), soort:'pallet', factor:1 }, r, { sl:r.sl || i + 1 }); delete x.container; return x; });
+  let gelezen = doc.regels.filter(r => !isGeenProduct(r)).map((r, i) => { const x = Object.assign({ id:'r' + uid(), soort:'pallet', factor:1 }, r, { sl:r.sl || i + 1 }); delete x.container; return x; });
+  gelezen = doosUitbreid(c, gelezen);
   c.data.regels = gelezen;
   if(kop.ref && !c.pakbon_ref) c.pakbon_ref = kop.ref;
   if(doc.container && !c.containernummer) c.containernummer = doc.container;
@@ -4796,6 +4945,7 @@ function vulRegels(c, doc, kop, bestand, methode, text){
   const dubbel = c.data.regels.filter(r => r.productcode && vastCodes.has(r.productcode)).length;
   c.data.regels = vast.concat(c.data.regels.filter(r => !(r.productcode && vastCodes.has(r.productcode))));
   c.data.regels.forEach((r, i) => { if(!r.sl) r.sl = i + 1; });
+  doosControle(c);
   // wat de pakbon zegt bewaren (voor het vergelijken met de inkooporder); foto's tellen niet als bron
   c.data.pakbon_gelezen = methode === 'ocr' ? null : { bestand, op:new Date().toISOString(), regels:gelezen.map(r => JSON.parse(JSON.stringify(r))) };
   // zekere koppelingen (EAN, maat, code anders geschreven) direct leren, zodat de volgende container ze meteen weet
@@ -4922,10 +5072,12 @@ async function pakbonnenBulk(files){
         const m = f._poBest ? poMatch(res, f._poBest) : null;
         if(m){
           const c = m.c;
-          c.data.po = { nr:res.ref, datum:res.poDatum, regels:res.regels.map(r => ({ code:r.productcode || r.pakbon_code, aantal:r.totaal })), score:Math.round(m.sc * 100) };
+          if((c.data.regels || []).some(r => r.model)) await kopieContainer(c, 'inkoopbestelling ' + res.ref + ' gekoppeld (dozen)');
+          c.data.po = { nr:res.ref, datum:res.poDatum, regels:res.regels.map(r => ({ code:r.productcode || r.pakbon_code, aantal:r.totaal, naam:r.omschrijving })), score:Math.round(m.sc * 100) };
+          const dp = doosPasToe(c);
           if(OPSLAG !== false){ try{ await opslagZet('c' + c.id + '/po.pdf', f); c.data.po.pad = 'c' + c.id + '/po.pdf'; }catch(e){} }
           await bewaarContainer(c);
-          log(f.name + ': inkoopbestelling ' + res.ref + ' hoort bij ' + levKort(c.leverancier) + ' ' + (c.pakbon_ref || c.containernummer || '') + ' (' + Math.round(m.sc * 100) + '% gelijk) — gekoppeld, geen nieuwe levering aangemaakt.', 'ok');
+          log(f.name + ': inkoopbestelling ' + res.ref + ' hoort bij ' + levKort(c.leverancier) + ' ' + (c.pakbon_ref || c.containernummer || '') + ' (' + Math.round(m.sc * 100) + '% gelijk) — gekoppeld, geen nieuwe levering aangemaakt.' + (dp ? ' ' + dp + ' verschil' + (dp > 1 ? 'len' : '') + ' met de pakbon (geel, kies per regel).' : ''), 'ok');
           continue;
         }
       }
