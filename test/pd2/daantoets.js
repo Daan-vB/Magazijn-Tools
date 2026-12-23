@@ -739,6 +739,12 @@ function check(d, regel, waar, x){
       && /const telR = R => R\.filter\(r => !r\.doos_extra\)/.test(h) && (h.match(/telR\(R\)/g) || []).length >= 6 && /match:'voorstel', bevestigd:false, factor:1, factor_bron:'vast', doos:true/.test(h) && /if\(gelijk\.length > 1\) return null/.test(h)
       && /if\(r\.doos\) return;/.test(h) && /r\.doos \|\| ALIAS\.some/.test(h) && /function doosControle/.test(h) && fs.existsSync(path.join(__dirname, 'powell.js')), '');
   }
+  /* ---------- D88: monster buiten het colli-totaal (Dongguan Chuanyu, 23-12) ---------- */
+  if(doe('D88')){
+    const h = fs.readFileSync(path.join(__dirname, '..', '..', 'containerplanning.html'), 'utf8');
+    check('D88', '§7 pakbontotaal colli (23-12): een monster dat los bij de lading zit (regel met geenColli, bijv. Woodstone 1 m²) telt wel als stuks maar niet als pallet/doos op het colli-totaal van de pakbon; de pakbon zegt dan "28 pallets" en de app telt ook 28', 
+      /const colliR = r => r\.geenColli \? 0/.test(h) && (h.match(/colliR\(r\)/g) || []).length >= 3 && !/telR\(R\)\.reduce\(\(a, r\) => a \+ \(num\(r\.aantal\) \|\| 0\), 0\)/.test(h), '');
+  }
   /* ---------- schrijven: alles onderschept, productcode heilig ---------- */
   if(doe('D1')) check('D1', '§1 Picqer alleen lezen: 0 geblokkeerde schrijfpogingen, geen aanroep van het tussenstation', T.blocked.length === 0, JSON.stringify(T.blocked.slice(0, 3)));
   console.log('\nINFO ' + info.join('\nINFO '));
